@@ -93,13 +93,14 @@ jobs:
       - name: Native environment, format, vet and test
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+          Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OSArchitecture | Out-String | Write-Host
           if ($env:RUNNER_ARCH -ne 'X64' -or (go env GOOS) -ne 'windows' -or (go env GOARCH) -ne 'amd64') { throw "Unexpected OS or architecture" }
           if ((go env GOVERSION) -ne 'go1.27.4' -or (go env CGO_ENABLED) -ne '1') { throw "Unexpected Go or CGO configuration" }
           if ((& $env:CC -dumpmachine) -ne 'x86_64-w64-mingw32' -or (& $env:CC -dumpfullversion) -ne '15.1.0') { throw "Unexpected compiler" }
           go version
           & $env:CC -v
-          if (gofmt -l cmd internal) { throw "go fmt check failed" }
+          $unformatted = gofmt -l cmd internal
+          if ($unformatted) { throw "gofmt reported: $unformatted" }
           go mod verify
           go vet ./...
           go test -v ./...
