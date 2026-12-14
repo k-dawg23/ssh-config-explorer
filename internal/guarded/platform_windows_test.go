@@ -27,6 +27,19 @@ func TestWindowsPathPolicy(t *testing.T) {
 		}
 		rejectApproval(t, path)
 	}
+	for _, overlong := range []string{
+		`C:\synthetic\` + strings.Repeat("a", 256),
+		`C:\synthetic\` + strings.Repeat("😀", 128),
+		`C:\synthetic\` + strings.Repeat("a", 32768),
+	} {
+		if ValidPath(overlong) {
+			t.Fatal("accepted overlong UTF-16 component")
+		}
+		rejectApproval(t, overlong)
+	}
+	if _, err := ntOpen(0, strings.Repeat("a", 32768), false, false); !errors.Is(err, ErrDenied) {
+		t.Fatal("native name length guard did not reject oversized input")
+	}
 	if !ValidPath(`C:/synthetic dir/config`) || !ValidPath(`c:\synthetic dir\config`) {
 		t.Fatal("rejected supported absolute path spelling")
 	}

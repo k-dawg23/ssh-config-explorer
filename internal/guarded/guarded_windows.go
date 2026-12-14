@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
 
@@ -84,7 +85,7 @@ func (f nativeFile) snapshot() (snapshot, error) {
 }
 
 func validNativePath(path string) bool {
-	if !utf8.ValidString(path) || len(path) < 4 ||
+	if len(path) < 4 || len(path) > 64*255*4+67 || !utf8.ValidString(path) ||
 		!strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", rune(path[0])) ||
 		path[1] != ':' || (path[2] != '\\' && path[2] != '/') {
 		return false
@@ -98,8 +99,10 @@ func validNativePath(path string) bool {
 			strings.ContainsAny(part, "<>:\"|?*") {
 			return false
 		}
+		units := 0
 		for _, r := range part {
-			if r < 32 {
+			units += utf16.RuneLen(r)
+			if r < 32 || units > 255 {
 				return false
 			}
 		}
@@ -201,6 +204,11 @@ func (p *parent) openFile(name string, read bool, expected identity) (nativeFile
 }
 
 func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
+	// The pinned x/sys constructor computes a 16-bit byte length. Bound the
+	// UTF-8 input before conversion so adding a UTF-16 NUL cannot overflow.
+	if len(name) > 4096 {
+		return 0, ErrDenied
+	}
 	filename, err := windows.NewNTUnicodeString(name)
 	if err != nil {
 		return 0, err
