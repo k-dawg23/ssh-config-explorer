@@ -33,7 +33,7 @@ func NewWindow(app fyne.App) fyne.Window {
 	})
 	header := container.NewBorder(nil, nil, logo, container.NewCenter(about), title)
 	band := container.NewStack(canvas.NewRectangle(color.NRGBA{16, 27, 53, 255}), container.NewPadded(header))
-	status := widget.NewLabel("No configuration open")
+	status := widget.NewLabelWithStyle("No configuration open", fyne.TextAlignCenter, fyne.TextStyle{})
 	status.Wrapping = fyne.TextWrapWord
 	choose := widget.NewButton("Enter file path…", func() {
 		showPathEntry(window, func(_ string) {
@@ -41,7 +41,7 @@ func NewWindow(app fyne.App) fyne.Window {
 		})
 	})
 	choose.Importance = widget.HighImportance
-	body := container.NewCenter(container.NewVBox(status, container.NewCenter(container.NewThemeOverride(choose, primaryTheme{}))))
+	body := container.NewCenter(container.NewVBox(container.NewGridWrap(fyne.NewSize(460, 34), status), container.NewCenter(container.NewThemeOverride(choose, primaryTheme{}))))
 	window.SetContent(container.NewBorder(band, nil, nil, nil, body))
 	window.Resize(fyne.NewSize(800, 600))
 	return window
@@ -53,7 +53,7 @@ func showAbout(window fyne.Window) {
 		widget.NewLabel(Version),
 		widget.NewLabel("One Week Builds"),
 	)
-	about := widget.NewModalPopUp(content, window.Canvas())
+	about := widget.NewModalPopUp(container.NewPadded(content), window.Canvas())
 	content.Add(widget.NewButton("Close", about.Hide))
 	about.Show()
 }
@@ -63,8 +63,12 @@ func showPathEntry(window fyne.Window, selected func(string)) (*widget.Entry, *w
 	path := widget.NewEntry()
 	path.SetPlaceHolder("Absolute path to the configuration file")
 	errorText := widget.NewLabel("")
-	message := container.NewVBox(widget.NewLabel("Configuration file path"), path, errorText)
-	choose := widget.NewModalPopUp(message, window.Canvas())
+	message := container.NewVBox(
+		widget.NewLabel("Configuration file path"),
+		container.NewGridWrap(fyne.NewSize(480, 40), path),
+		errorText,
+	)
+	choose := widget.NewModalPopUp(container.NewPadded(message), window.Canvas())
 	closePicker := func() {
 		path.SetText("")
 		choose.Hide()

@@ -26,7 +26,7 @@ func TestFoundationWindow(t *testing.T) {
 	chrome := window.Content().(*fyne.Container)
 	body := chrome.Objects[0].(*fyne.Container)
 	content := body.Objects[0].(*fyne.Container)
-	if status := content.Objects[0].(*widget.Label).Text; status != "No configuration open" {
+	if status := content.Objects[0].(*fyne.Container).Objects[0].(*widget.Label).Text; status != "No configuration open" {
 		t.Fatalf("initial status = %q", status)
 	}
 	window.Close()
