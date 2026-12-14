@@ -1,0 +1,104 @@
+package guarded
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"golang.org/x/sys/windows"
+)
+
+func symlinkUnavailable(err error) bool {
+	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+func TestWindowsPathPolicy(t *testing.T) {
+	for _, path := range []string{
+		`C:config`, `\config`, `\\example.invalid\share\config`, `\\?\C:\config`,
+		`\\.\C:\config`, `C:\data\NUL.txt`, `C:\data\COM¹.conf`, `C:\data\CONIN$`,
+		`C:\data\config:stream`, `C:\data.\config`, `C:\data \config`, `C:\data\..\config`,
+	} {
+		if ValidPath(path) {
+			t.Errorf("accepted invalid path %q", path)
+		}
+		rejectApproval(t, path)
+	}
+	if !ValidPath(`C:/synthetic dir/config`) || !ValidPath(`c:\synthetic dir\config`) {
+		t.Fatal("rejected supported absolute path spelling")
+	}
+}
+
+func TestWindowsCaseAlias(t *testing.T) {
+	path := newFixture(t)
+	a := approvedFixture(t, path)
+	alias := filepath.Join(filepath.Dir(path), "CONFIG")
+	data, err := a.ReadPrefix(alias, MaxPrefix)
+	if err != nil || string(data) != "Host synthetic.example\n" {
+		t.Fatalf("case alias failed: %v", err)
+	}
+}
+
+func TestWindowsJunction(t *testing.T) {
+	path := newFixture(t)
+	external := newFixture(t)
+	alias := filepath.Join(filepath.Dir(path), "junction")
+	out, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", alias, filepath.Dir(external)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("could not create synthetic junction: %v (%s)", err, out)
+	}
+	rejectApproval(t, filepath.Join(alias, "config"))
+	if err := os.Remove(alias); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWindowsSubstVolume(t *testing.T) {
+	path := newFixture(t)
+	for _, letter := range "ZYXWVUTSRQPONMLKJIHGFED" {
+		drive := string(letter) + ":"
+		if windows.GetDriveType(windows.StringToUTF16Ptr(drive+`\`)) != windows.DRIVE_NO_ROOT_DIR {
+			continue
+		}
+		if out, err := exec.Command("subst.exe", drive, filepath.Dir(path)).CombinedOutput(); err != nil {
+			t.Fatalf("could not create a synthetic drive alias: %v (%s)", err, out)
+		}
+		t.Cleanup(func() {
+			if err := exec.Command("subst.exe", drive, "/D").Run(); err != nil {
+				t.Error(err)
+			}
+		})
+		rejectApproval(t, drive+`\config`)
+		return
+	}
+	t.Skip("no unused drive letter for a synthetic drive alias")
+}
+
+func TestWindowsACLDenial(t *testing.T) {
+	path := newFixture(t)
+	a := approvedFixture(t, path)
+	u, err := user.Current()
+	if err != nil || !strings.HasPrefix(u.Uid, "S-1-") {
+		t.Fatalf("could not determine native user SID: %v", err)
+	}
+	principal := "*" + u.Uid
+	out, err := exec.Command("icacls.exe", path, "/deny", principal+":(RD)").CombinedOutput()
+	if err != nil {
+		t.Fatalf("could not deny READ_DATA on the fixture: %v (%s)", err, out)
+	}
+	t.Cleanup(func() {
+		if err := exec.Command("icacls.exe", path, "/remove:d", principal).Run(); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := os.ReadFile(path); !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("ordinary read did not confirm the synthetic ACL: %v", err)
+	}
+	data, err := a.ReadPrefix(path, MaxPrefix)
+	if err == nil || len(data) != 0 {
+		t.Fatal("read data despite native ACL")
+	}
+}

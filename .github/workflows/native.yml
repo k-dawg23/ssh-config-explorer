@@ -1,0 +1,165 @@
+name: Native verification
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      windows-foundation-sample:
+        description: Transfer the approved Windows foundation sample for manual verification
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: '1'
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache: false
+      - name: Graphics and compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libgl1-mesa-dev xorg-dev libxxf86vm-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dri xvfb xauth openbox xdotool
+          cat /etc/os-release
+          uname -m
+          test "$RUNNER_ARCH" = X64
+          test "$(go env GOOS)/$(go env GOARCH)/$(go env CGO_ENABLED)" = linux/amd64/1
+          test "$(go env GOVERSION)" = go1.27.4
+          go version
+          gcc --version
+          pkg-config --modversion gl x11 xrandr xcursor xi xinerama xxf86vm xkbcommon wayland-client
+      - name: Format, vet and test
+        run: |
+          test -z "$(gofmt -l cmd internal)"
+          go mod verify
+          go vet ./...
+          go test -v ./...
+          go test -race ./internal/...
+      - name: Native build and X11 smoke
+        run: |
+          go build -trimpath -buildvcs=true -o build/ ./cmd/ssh-config-explorer
+          go version -m build/ssh-config-explorer
+          file build/ssh-config-explorer
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1280x900x24' bash scripts/x11-smoke.sh build/ssh-config-explorer
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache: false
+      - name: Pin AMD64 MinGW-w64
+        run: |
+          $base = 'https://github.com/niXman/mingw-builds-binaries/releases/download/15.1.0-rt_v12-rev0'
+          $name = 'x86_64-15.1.0-release-posix-seh-ucrt-rt_v12-rev0.7z'
+          $archive = Join-Path $env:RUNNER_TEMP $name
+          $destination = Join-Path $env:RUNNER_TEMP 'pinned-mingw'
+          curl.exe --fail --location --silent --show-error "$base/$name" -o $archive
+          if ($LASTEXITCODE -ne 0) { throw "Compiler download failed" }
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($hash -ne 'c83e2ae8af805aa2a5d458f6001f67152c8d88b5d4f74a84bcf3e9322e5d40f3') { throw "Compiler checksum mismatch" }
+          7z x $archive "-o$destination" -y | Select-Object -Last 8
+          if ($LASTEXITCODE -ne 0) { throw "Compiler extraction failed" }
+          $bin = Join-Path $destination 'mingw64/bin'
+          $compiler = Join-Path $bin 'gcc.exe'
+          if (!(Test-Path $compiler)) { throw "Pinned compiler missing" }
+          $bin >> $env:GITHUB_PATH
+          "CC=$compiler" >> $env:GITHUB_ENV
+      - name: Native environment, format, vet and test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, BuildNumber, OSArchitecture
+          if ($env:RUNNER_ARCH -ne 'X64' -or (go env GOOS) -ne 'windows' -or (go env GOARCH) -ne 'amd64') { throw "Unexpected OS or architecture" }
+          if ((go env GOVERSION) -ne 'go1.27.4' -or (go env CGO_ENABLED) -ne '1') { throw "Unexpected Go or CGO configuration" }
+          if ((& $env:CC -dumpmachine) -ne 'x86_64-w64-mingw32' -or (& $env:CC -dumpfullversion) -ne '15.1.0') { throw "Unexpected compiler" }
+          go version
+          & $env:CC -v
+          if (gofmt -l cmd internal) { throw "go fmt check failed" }
+          go mod verify
+          go vet ./...
+          go test -v ./...
+      - name: Native GUI build and PE imports
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force build | Out-Null
+          go build -trimpath -buildvcs=true -ldflags=-H=windowsgui -o build/ssh-config-explorer.exe ./cmd/ssh-config-explorer
+          go version -m build/ssh-config-explorer.exe
+          $objdump = Join-Path (Split-Path $env:CC) 'objdump.exe'
+          $architecture = & $objdump -f build/ssh-config-explorer.exe
+          $architecture
+          if (!($architecture -match 'architecture: i386:x86-64')) { throw "Unexpected PE architecture" }
+          $imports = & $objdump -p build/ssh-config-explorer.exe
+          $imports | Select-String 'DLL Name:'
+          if ($imports -match 'DLL Name:\s+lib(gcc|stdc\+\+|winpthread)') { throw "Unexpected MinGW runtime DLL import" }
+      - name: Create and verify Windows foundation ZIP
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.windows-foundation-sample
+        run: ./scripts/windows-foundation.ps1
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.windows-foundation-sample
+        with:
+          name: windows-foundation-${{ github.sha }}
+          path: |
+            build/ssh-config-explorer-foundation-windows-amd64.zip
+            build/windows-foundation-sha256.txt
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  fedora-advisory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    continue-on-error: true
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          architecture: x64
+          cache: false
+      - name: Fedora family compilation and tests
+        run: |
+          docker pull fedora:45
+          docker image inspect fedora:45 --format '{{json .RepoDigests}}'
+          docker run --rm \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/src,readonly" \
+            --mount "type=bind,src=$(go env GOROOT),dst=/go-sdk,readonly" \
+            --workdir /src fedora:45 bash -euc '
+              cat /etc/os-release
+              dnf -y install gcc pkgconf-pkg-config git mesa-libGL-devel libX11-devel libXxf86vm-devel libXcursor-devel libXrandr-devel libXi-devel libXinerama-devel libxkbcommon-devel wayland-devel
+              export PATH="/go-sdk/bin:$PATH" GOTOOLCHAIN=local CGO_ENABLED=1
+              go version
+              gcc --version
+              git config --global --add safe.directory /src
+              # Overlay storage is outside the guarded reader filesystem allowlist.
+              go test -v ./internal/ui
+              go test -v ./internal/guarded -run "^TestLinuxMountBoundary$"
+              go build -trimpath -buildvcs=true -o /tmp/ssh-config-explorer ./cmd/ssh-config-explorer
+            '
