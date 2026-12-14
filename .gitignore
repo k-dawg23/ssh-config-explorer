@@ -1,0 +1,11 @@
+/dist/
+/build/
+/ssh-config-explorer
+/ssh-config-explorer.exe
+*.test
+*.prof
+.env
+.env.*
+*.pem
+*.key
+.ssh/
