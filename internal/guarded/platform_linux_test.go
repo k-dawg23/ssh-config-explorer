@@ -43,7 +43,7 @@ func TestLinuxMountBoundary(t *testing.T) {
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "config")
 	writeFixture(t, path, "Host mount.example\n")
-	if a, err := Approve(path); !errors.Is(err, unix.EXDEV) {
+	if a, err := pinFile(path); !errors.Is(err, unix.EXDEV) {
 		if a != nil {
 			_ = a.Close()
 		}
@@ -80,5 +80,32 @@ func TestLinuxReopenPinnedObject(t *testing.T) {
 	n, err := reader.Read(b)
 	if err != nil || string(b[:n]) != "Host synthetic.example" {
 		t.Fatalf("unexpected descriptor bytes %q: %v", b[:n], err)
+	}
+}
+
+func rejectDirectorySubstitution(t *testing.T, s *Session, dir, file Review, req FileRequest) {
+	t.Helper()
+	directoryFD := dir.entry.dir.handle.fd()
+	fileFD := file.entry.file.pin.fd()
+	base := filepath.Dir(req.Path)
+	if err := os.Rename(base, base+".original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, req.Path, "Host substitute.example\n")
+	a := new(testAccounting)
+	b, err := readSynthetic(s, file, req, a, MaxPrefix)
+	statusIs(t, err, GuardRejected)
+	if b != nil || a.bytes != 0 {
+		t.Fatal("replaced directory permitted content access")
+	}
+	statusIs(t, s.Load(file, req, a), Invalidated)
+	assertReleased(t, dir, file)
+	for _, fd := range []int{directoryFD, fileFD} {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("retired native descriptor %d was still live: %v", fd, err)
+		}
 	}
 }

@@ -129,10 +129,12 @@ type parent struct {
 	id    identity
 }
 
-func (p *parent) close() {
+func (p *parent) close() error {
+	var err error
 	for i := len(p.chain) - 1; i >= 0; i-- {
-		_ = p.chain[i].close()
+		err = errors.Join(err, p.chain[i].close())
 	}
+	return err
 }
 
 func openParent(path string) (*parent, error) {

@@ -1,4 +1,4 @@
-// Package guarded provides exact-file approval and bounded native reads.
+// Package guarded provides session authorisation and guarded configuration access.
 package guarded
 
 import (
@@ -46,10 +46,9 @@ func allowedName(path string) bool {
 	}
 }
 
-// Approval pins one file identity and its parent. Close releases the identity.
-// The caller must obtain explicit consent and apply any session-specific resource
-// and scope exclusions before calling Approve.
-type Approval struct {
+// approval pins one file identity and its parent for review. The session
+// grants content permission separately. Close releases both native pins.
+type approval struct {
 	mu     sync.Mutex
 	path   string
 	parent identity
@@ -58,8 +57,8 @@ type Approval struct {
 	scope  *parent
 }
 
-// Approve records the identity using metadata access. It reads no file data.
-func Approve(path string) (*Approval, error) {
+// pinFile records the identity using metadata access. It reads no file data.
+func pinFile(path string) (*approval, error) {
 	if !ValidPath(path) || !allowedName(path) {
 		return nil, ErrDenied
 	}
@@ -70,32 +69,27 @@ func Approve(path string) (*Approval, error) {
 	}
 	pin, id, err := scope.openFile(filepath.Base(path), false, identity{})
 	if err != nil {
-		scope.close()
-		return nil, err
+		return nil, errors.Join(err, scope.close())
 	}
-	return &Approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope}, nil
+	return &approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope}, nil
 }
 
-func (a *Approval) Close() error {
+func (a *approval) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.pin == 0 {
 		return nil
 	}
-	err := a.pin.close()
+	err := errors.Join(a.pin.close(), a.scope.close())
 	a.pin = 0
-	a.scope.close()
 	a.scope = nil
 	return err
 }
 
-// ReadPrefix reads at most limit bytes after revalidating the approved path,
-// parent and file on native handles. A caller must classify and account for the
-// result before admitting content.
-func (a *Approval) ReadPrefix(path string, limit int) ([]byte, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.pin == 0 || limit < 1 || limit > MaxPrefix || !ValidPath(path) || !allowedName(path) {
+// verifiedParent requires the approval lock. Keep the returned parent live
+// through the handle-relative open.
+func (a *approval) verifiedParent(path string) (*parent, error) {
+	if a.pin == 0 || !ValidPath(path) || !allowedName(path) {
 		return nil, ErrDenied
 	}
 	path = filepath.Clean(path)
@@ -106,10 +100,44 @@ func (a *Approval) ReadPrefix(path string, limit int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer scope.close()
 	if scope.id != a.parent {
+		return nil, errors.Join(ErrDenied, scope.close())
+	}
+	return scope, nil
+}
+
+func (a *approval) verify(path string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	scope, err := a.verifiedParent(path)
+	if err != nil {
+		return err
+	}
+	defer scope.close()
+	file, id, err := scope.openFile(filepath.Base(path), false, identity{})
+	if err != nil {
+		return err
+	}
+	defer file.close()
+	if id != a.file {
+		return ErrDenied
+	}
+	return nil
+}
+
+// readPrefix reads at most limit bytes after revalidating the approved path,
+// parent and file on native handles. M2-03 exercises it only in tests.
+func (a *approval) readPrefix(path string, limit int) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if limit < 1 || limit > MaxPrefix {
 		return nil, ErrDenied
 	}
+	scope, err := a.verifiedParent(path)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.close()
 	handle, _, err := scope.openFile(filepath.Base(path), true, a.file)
 	if err != nil {
 		return nil, err
@@ -122,10 +150,12 @@ func (a *Approval) ReadPrefix(path string, limit int) ([]byte, error) {
 	prefix := make([]byte, limit)
 	n, err := io.ReadFull(handle, prefix)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		clear(prefix)
 		return nil, err
 	}
 	after, err := handle.snapshot()
 	if err != nil || after != before {
+		clear(prefix)
 		return nil, ErrDenied
 	}
 	return prefix[:n:n], nil

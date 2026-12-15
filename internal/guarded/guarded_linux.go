@@ -66,7 +66,7 @@ type parent struct {
 	id     identity
 }
 
-func (p *parent) close() { _ = p.handle.close() }
+func (p *parent) close() error { return p.handle.close() }
 
 func openParent(path string) (*parent, error) {
 	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)

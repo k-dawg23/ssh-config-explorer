@@ -21,9 +21,9 @@ func writeFixture(t *testing.T, path, content string) {
 	}
 }
 
-func approvedFixture(t *testing.T, path string) *Approval {
+func approvedFixture(t *testing.T, path string) *approval {
 	t.Helper()
-	approved, err := Approve(path)
+	approved, err := pinFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,15 +33,15 @@ func approvedFixture(t *testing.T, path string) *Approval {
 
 func rejectApproval(t *testing.T, path string) {
 	t.Helper()
-	if approval, err := Approve(path); err == nil {
+	if approval, err := pinFile(path); err == nil {
 		_ = approval.Close()
 		t.Fatal("unexpected approval")
 	}
 }
 
-func rejectRead(t *testing.T, approval *Approval, path string) {
+func rejectRead(t *testing.T, approval *approval, path string) {
 	t.Helper()
-	if data, err := approval.ReadPrefix(path, MaxPrefix); err == nil || len(data) != 0 {
+	if data, err := approval.readPrefix(path, MaxPrefix); err == nil || len(data) != 0 {
 		t.Fatal("returned data or accepted a disallowed read")
 	}
 }
@@ -49,7 +49,7 @@ func rejectRead(t *testing.T, approval *Approval, path string) {
 func TestApprovedAccess(t *testing.T) {
 	path := newFixture(t)
 	a := approvedFixture(t, path)
-	got, err := a.ReadPrefix(path, 4)
+	got, err := a.readPrefix(path, 4)
 	if err != nil || string(got) != "Host" {
 		t.Fatalf("prefix %q, error %v", got, err)
 	}
@@ -59,7 +59,7 @@ func TestApprovedAccess(t *testing.T) {
 	denied := filepath.Join(filepath.Dir(path), "id_synthetic")
 	writeFixture(t, denied, "synthetic sentinel")
 	rejectApproval(t, denied)
-	if _, err := a.ReadPrefix(path, MaxPrefix+1); err == nil {
+	if _, err := a.readPrefix(path, MaxPrefix+1); err == nil {
 		t.Fatal("accepted an oversized prefix")
 	}
 	if err := a.Close(); err != nil {
@@ -115,11 +115,11 @@ func TestConcurrentSubstitution(t *testing.T) {
 		result <- nil
 	}()
 	<-firstMove
-	data, firstErr := a.ReadPrefix(path, MaxPrefix)
+	data, firstErr := a.readPrefix(path, MaxPrefix)
 	close(resume)
 	unexpected := firstErr == nil || len(data) != 0
 	for i := 0; i < 400; i++ {
-		data, err := a.ReadPrefix(path, MaxPrefix)
+		data, err := a.readPrefix(path, MaxPrefix)
 		if err == nil && !bytes.Equal(data, []byte("Host synthetic.example\n")) {
 			unexpected = true
 		}
