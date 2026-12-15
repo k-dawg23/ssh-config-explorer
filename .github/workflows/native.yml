@@ -91,9 +91,26 @@ jobs:
           $bin >> $env:GITHUB_PATH
           "CC=$compiler" >> $env:GITHUB_ENV
       - name: Native environment, format, vet and test
+        env:
+          M2_04B_REFERENCE_SSH: ''
+          M2_04B_DISPOSABLE_PROFILE: ''
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, BuildNumber, OSArchitecture | Out-String | Write-Host
+          Write-Host "Runner image: $env:ImageOS ($env:ImageVersion)"
+          Write-Host "Tested revision: $(git rev-parse HEAD)"
+          $env:TMP = $env:RUNNER_TEMP
+          $env:TEMP = $env:RUNNER_TEMP
+          $fixtureDrive = [System.IO.DriveInfo]::new([System.IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          if ($fixtureDrive.DriveType -ne 'Fixed' -or $fixtureDrive.DriveFormat -ne 'NTFS') { throw "Native fixtures require fixed local NTFS" }
+          Write-Host "Fixture volume: $($fixtureDrive.DriveType) $($fixtureDrive.DriveFormat)"
+          $systemSsh = Join-Path ([Environment]::SystemDirectory) 'OpenSSH/ssh.exe'
+          if (Test-Path -LiteralPath $systemSsh -PathType Leaf) {
+            Write-Host "System OpenSSH file version: $((Get-Item -LiteralPath $systemSsh).VersionInfo.ProductVersion)"
+          } else {
+            Write-Host "System OpenSSH executable absent at the standard Windows path"
+          }
+          Write-Host "OpenSSH reference probes NOT RUN: hosted CI has no verified profile, network and agent isolation for the reference process."
           if ($env:RUNNER_ARCH -ne 'X64' -or (go env GOOS) -ne 'windows' -or (go env GOARCH) -ne 'amd64') { throw "Unexpected OS or architecture" }
           if ((go env GOVERSION) -ne 'go1.27.4' -or (go env CGO_ENABLED) -ne '1') { throw "Unexpected Go or CGO configuration" }
           if ((& $env:CC -dumpmachine) -ne 'x86_64-w64-mingw32' -or (& $env:CC -dumpfullversion) -ne '15.1.0') { throw "Unexpected compiler" }
@@ -104,7 +121,7 @@ jobs:
           if ($unformatted) { throw "gofmt reported: $unformatted" }
           go mod verify
           go vet ./...
-          go test -v ./...
+          go test -count=1 -v ./...
       - name: Native GUI build and PE imports
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
