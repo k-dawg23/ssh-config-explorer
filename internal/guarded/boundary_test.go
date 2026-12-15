@@ -15,9 +15,10 @@ import (
 // loading until the mandatory admission checks are implemented.
 func TestInterimContentBoundary(t *testing.T) {
 	blocked := map[string]string{
-		"os":                      "Open OpenFile OpenInRoot OpenRoot ReadFile DirFS",
-		"io/fs":                   "ReadFile",
-		"io/ioutil":               "ReadFile",
+		"os":                      "Open OpenFile OpenInRoot OpenRoot ReadFile ReadDir DirFS",
+		"io/fs":                   "ReadFile ReadDir Glob WalkDir",
+		"io/ioutil":               "ReadFile ReadDir",
+		"path/filepath":           "Glob Walk WalkDir",
 		"fyne.io/fyne/v2/storage": "Reader",
 		"fyne.io/fyne/v2/dialog":  "NewFileOpen ShowFileOpen",
 		"github.com/k-dawg23/ssh-config-explorer/internal/config": "Lex Parse",

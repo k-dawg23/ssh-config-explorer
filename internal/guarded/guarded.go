@@ -10,6 +10,7 @@ import (
 )
 
 const MaxPrefix = 4096
+const MaxPathDepth = 64
 
 var ErrDenied = errors.New("guarded file access denied")
 
@@ -19,7 +20,7 @@ func ValidPath(path string) bool {
 }
 
 func validParts(parts []string) bool {
-	if len(parts) == 0 || len(parts) > 64 {
+	if len(parts) == 0 || len(parts) > MaxPathDepth {
 		return false
 	}
 	for _, part := range parts {
@@ -126,7 +127,7 @@ func (a *approval) verify(path string) error {
 }
 
 // readPrefix reads at most limit bytes after revalidating the approved path,
-// parent and file on native handles. M2-03 exercises it only in tests.
+// parent and file on native handles. Only tests use it before classification.
 func (a *approval) readPrefix(path string, limit int) ([]byte, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

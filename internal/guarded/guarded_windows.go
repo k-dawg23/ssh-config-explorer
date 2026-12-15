@@ -244,3 +244,7 @@ func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
 	}
 	return nativeFile(handle), nil
 }
+
+// Windows wildcard processing remains unresolved until native case matching and
+// ordering can be established. These operations fail closed until then.
+func (p *parent) listNames(func(directoryName) bool) error { return ErrDenied }

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -10,10 +11,11 @@ import (
 const MaxFileBytes = 1 << 20
 const MaxLineBytes = 64 << 10
 const MaxRecords = 50000
+const MaxIncludeDepth = 16
 
 type SourceID string
 
-// Source identifies a supplied file; IncludeChain is reserved for loader provenance.
+// Source identifies a supplied file and the Include sites leading to this occurrence.
 type Source struct {
 	ID           SourceID
 	IncludeChain []Location
@@ -62,7 +64,7 @@ func Lex(source Source, content []byte) Result {
 	add := func(code string, line int, message string) {
 		result.Diagnostics = append(result.Diagnostics, Diagnostic{code, Error, Location{source.ID, line}, message})
 	}
-	if len(source.IncludeChain) > 16 {
+	if len(source.IncludeChain) > MaxIncludeDepth {
 		add("provenance_limit", 1, "Include provenance exceeds the 16 edge limit.")
 		result.Incomplete = true
 		return result
@@ -176,7 +178,7 @@ func lexLine(rec *Record, line []byte) (string, string) {
 				break
 			}
 			started = true
-			if c == '\\' {
+			if c == '\\' && !(runtime.GOOS == "windows" && rec.NormalizedKeyword == "include") {
 				i++
 				if i == len(s) {
 					return "unsupported_escape", "Trailing escape or continuation is unsupported."

@@ -83,6 +83,31 @@ func TestLinuxReopenPinnedObject(t *testing.T) {
 	}
 }
 
+func TestDiscoveryReleasesLinuxHandles(t *testing.T) {
+	d, _, _, root, ssh := discoveryFixture(t)
+	ticket := grantDirectory(t, d.session, ssh)
+	grants := map[string]Review{ssh: ticket}
+	writeFixture(t, filepath.Join(ssh, "one.conf"), "Host synthetic\n")
+	descriptors := func() int {
+		t.Helper()
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	before := descriptors()
+	for i := 0; i < 32; i++ {
+		got := d.Discover("*.conf", originFor(root.Path, 1), grants)
+		if got.Incomplete || len(got.Candidates) != 1 {
+			t.Fatalf("round %d: %+v", i, got)
+		}
+	}
+	if after := descriptors(); after != before {
+		t.Fatalf("open descriptor count changed from %d to %d", before, after)
+	}
+}
+
 func rejectDirectorySubstitution(t *testing.T, s *Session, dir, file Review, req FileRequest) {
 	t.Helper()
 	directoryFD := dir.entry.dir.handle.fd()

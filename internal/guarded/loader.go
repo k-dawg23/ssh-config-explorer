@@ -18,8 +18,8 @@ type Accounting interface {
 	Reserve(resource Resource, count int) bool
 }
 
-// Load checks session consent and native identity. During M2-03 a verified
-// request ends with ClassificationUnavailable. Production loading stays closed
+// Load checks session consent and native identity. A verified request ends
+// with ClassificationUnavailable. Production loading stays closed
 // until sensitive-resource exclusions, classification and budgets are mandatory.
 func (s *Session) Load(ticket Review, req FileRequest, accounting Accounting) error {
 	return s.withApprovedFile(ticket, req, accounting, func(*approval, string) error {

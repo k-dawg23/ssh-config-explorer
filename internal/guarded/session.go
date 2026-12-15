@@ -141,6 +141,10 @@ func (s *Session) ReviewDirectory(path string) (Review, error) {
 // ReviewFile pins an Include candidate and its parent through metadata-only access.
 // Review the returned ticket before calling ApproveFile or ApproveBatch.
 func (s *Session) ReviewFile(req FileRequest) (Review, error) {
+	return s.reviewFile(req, identity{})
+}
+
+func (s *Session) reviewFile(req FileRequest, observed identity) (Review, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.verifyRoot(); err != nil {
@@ -176,6 +180,9 @@ func (s *Session) ReviewFile(req FileRequest) (Review, error) {
 		} else if r.matches(req) {
 			existing = r
 		}
+	}
+	if file != nil && observed != (identity{}) && file.file != observed {
+		err = errors.Join(err, ErrDenied)
 	}
 	if err != nil {
 		if file != nil {
@@ -278,6 +285,19 @@ func (s *Session) CheckDirectory(ticket Review, path string) error {
 }
 
 func (s *Session) checkDirectory(ticket Review, path string) (*review, error) {
+	r, err := s.directoryApproval(ticket, path)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.verifyDirectory(r, path); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// directoryApproval checks the consent before any directory metadata operation.
+// The caller holds the session lock and must verify the native identity.
+func (s *Session) directoryApproval(ticket Review, path string) (*review, error) {
 	r, err := s.lookup(ticket)
 	if err != nil {
 		return nil, err
@@ -291,9 +311,6 @@ func (s *Session) checkDirectory(ticket Review, path string) (*review, error) {
 	if !ValidPath(path) || !samePath(r.req.Path, filepath.Clean(path)) {
 		return nil, &AccessError{Status: InvalidRequest}
 	}
-	if err := s.verifyDirectory(r, filepath.Clean(path)); err != nil {
-		return nil, err
-	}
 	return r, nil
 }
 
@@ -305,15 +322,25 @@ func (s *Session) discoveryScope(req FileRequest) (*review, error) {
 }
 
 func (s *Session) verifyDirectory(r *review, path string) error {
-	dir, err := openParent(path)
+	dir, err := s.verifiedDirectory(r, path)
 	if err != nil {
+		return err
+	}
+	if err := dir.close(); err != nil {
 		return s.guardFailure(r, err)
 	}
-	defer dir.close()
-	if dir.id != r.dir.id {
-		return s.guardFailure(r, ErrDenied)
-	}
 	return nil
+}
+
+func (s *Session) verifiedDirectory(r *review, path string) (*parent, error) {
+	dir, err := openParent(filepath.Clean(path))
+	if err != nil {
+		return nil, s.guardFailure(r, err)
+	}
+	if dir.id != r.dir.id {
+		return nil, s.guardFailure(r, errors.Join(ErrDenied, dir.close()))
+	}
+	return dir, nil
 }
 
 // Revoke denies, cancels, expires or invalidates a review. Revoking directory

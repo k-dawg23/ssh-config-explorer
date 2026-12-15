@@ -1,12 +1,14 @@
 package guarded
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -160,4 +162,73 @@ func openLinuxReader(file nativeFile) (nativeFile, error) {
 		return 0, err
 	}
 	return nativeFile(fd + 1), nil
+}
+
+// listNames enumerates native directory records through the verified handle.
+// Only a fixed-size kernel batch and one parsed name at a time cross this boundary.
+func (p *parent) listNames(inspect func(directoryName) bool) (err error) {
+	fd, err := unix.Openat2(p.handle.fd(), ".", &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: noRedirect,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, unix.Close(fd)) }()
+	before, err := directoryStamp(fd)
+	if err != nil {
+		return err
+	}
+	if err := inspectLinuxNames(fd, inspect); err != nil {
+		return err
+	}
+	after, err := directoryStamp(fd)
+	if err != nil || after != before {
+		return ErrDenied
+	}
+	return nil
+}
+
+func inspectLinuxNames(fd int, inspect func(directoryName) bool) error {
+	const lengthOffset = int(unsafe.Offsetof(unix.Dirent{}.Reclen))
+	const typeOffset = int(unsafe.Offsetof(unix.Dirent{}.Type))
+	const nameOffset = int(unsafe.Offsetof(unix.Dirent{}.Name))
+	var buf [8192]byte
+	for {
+		n, err := unix.ReadDirent(fd, buf[:])
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return err
+		}
+		for records := buf[:n]; len(records) != 0; {
+			if len(records) <= nameOffset {
+				return ErrDenied
+			}
+			length := int(binary.NativeEndian.Uint16(records[lengthOffset:]))
+			if length <= nameOffset || length > len(records) {
+				return ErrDenied
+			}
+			_, _, names := unix.ParseDirent(records[:length], 1, nil)
+			if len(names) != 0 {
+				kind := otherEntry
+				switch records[typeOffset] {
+				case unix.DT_DIR:
+					kind = directoryEntry
+				case unix.DT_LNK, unix.DT_UNKNOWN:
+					kind = unresolvedEntry
+				}
+				if !inspect(directoryName{names[0], kind}) {
+					return nil
+				}
+			}
+			records = records[length:]
+		}
+	}
+}
+
+func directoryStamp(fd int) ([2]unix.Timespec, error) {
+	var stat unix.Stat_t
+	err := unix.Fstat(fd, &stat)
+	return [2]unix.Timespec{stat.Mtim, stat.Ctim}, err
 }

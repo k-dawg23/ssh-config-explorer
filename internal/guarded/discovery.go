@@ -1,0 +1,340 @@
+package guarded
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/k-dawg23/ssh-config-explorer/internal/config"
+)
+
+const (
+	MaxDiscoveryEntries     = 4096
+	MaxDiscoveryDirectories = 256
+	MaxIncludeMatches       = 128
+)
+
+// DirectoryRequest names an exact directory requiring separate metadata consent.
+type DirectoryRequest struct {
+	Path   string
+	Origin config.Location
+}
+
+type entryKind uint8
+
+const (
+	otherEntry entryKind = iota
+	directoryEntry
+	unresolvedEntry
+)
+
+type directoryName struct {
+	name string
+	kind entryKind
+}
+
+// Candidate is a path for individual content review. An observed identity is
+// meaningful only within the directory grant that produced it.
+type Candidate struct {
+	Request FileRequest
+	id      identity
+}
+
+// ReviewCandidate reopens candidate metadata to pin the exact object for a
+// separate content decision. Discovery alone issues no content permission.
+func (s *Session) ReviewCandidate(candidate Candidate) (Review, error) {
+	return s.reviewFile(candidate.Request, candidate.id)
+}
+
+type Expansion struct {
+	Candidates  []Candidate
+	Directories []DirectoryRequest
+	Diagnostics []config.Diagnostic
+	Incomplete  bool
+	stopped     bool
+}
+
+// Discovery holds aggregate metadata accounting for one load or refresh.
+// Reuse it across every Include occurrence in that operation. The session
+// serialises discovery with review, revocation and native identity checks.
+type Discovery struct {
+	session    *Session
+	home       string
+	accounting Accounting
+	entries    int
+	dirs       int
+	exhausted  bool
+}
+
+func (s *Session) NewDiscovery(accounting Accounting) *Discovery {
+	home, _ := os.UserHomeDir()
+	return &Discovery{session: s, home: home, accounting: accounting}
+}
+
+// Discover expands one argument using only the supplied directory grants.
+// Directory keys are the exact absolute paths returned in DirectoryRequest.
+// A literal outside granted scope is returned for individual file review
+// without probing that target.
+func (d *Discovery) Discover(argument string, origin config.Location, grants map[string]Review) Expansion {
+	d.session.mu.Lock()
+	defer d.session.mu.Unlock()
+	exp := expansion{discovery: d, origin: origin, grants: grants}
+	if d.exhausted {
+		exp.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
+		exp.result.stopped = true
+		return exp.result
+	}
+	target, code := interpretInclude(d.home, argument)
+	if code != "" {
+		exp.warn(code, "Include path cannot be interpreted within the supported path rules.")
+		return exp.result
+	}
+	if origin.Source == "" || origin.Line < 1 {
+		exp.warn("invalid_include_origin", "Include origin is missing.")
+		return exp.result
+	}
+	last := target.parts[len(target.parts)-1]
+	if !last.glob && !allowedName(last.name) {
+		exp.warn("include_guard_rejected", "The Include name is blocked by the native access policy.")
+		return exp.result
+	}
+	if err := d.session.verifyRoot(); err != nil {
+		exp.access(err)
+		return exp.result
+	}
+	for _, part := range target.parts {
+		if part.glob && runtime.GOOS == "windows" {
+			exp.warn("include_glob_semantics_unverified", "Native Windows wildcard matching and ordering are unresolved.")
+			return exp.result
+		}
+	}
+	exp.expand(target.base, target.parts, false)
+	if d.exhausted || exp.matchLimit {
+		exp.result.Candidates = nil
+	}
+	exp.result.stopped = d.exhausted
+	slices.SortFunc(exp.result.Candidates, func(a, b Candidate) int {
+		return strings.Compare(a.Request.Path, b.Request.Path)
+	})
+	if exp.wildcard && !exp.result.Incomplete && len(exp.result.Candidates) == 0 {
+		exp.result.Diagnostics = append(exp.result.Diagnostics,
+			config.Diagnostic{Code: "include_unmatched", Severity: config.Info, Location: origin, Message: "Include pattern matched no files."})
+	}
+	return exp.result
+}
+
+type expansion struct {
+	discovery  *Discovery
+	origin     config.Location
+	grants     map[string]Review
+	result     Expansion
+	wildcard   bool
+	matches    int
+	matchLimit bool
+}
+
+func (e *expansion) warn(code, message string) {
+	e.result.Incomplete = true
+	e.result.Diagnostics = append(e.result.Diagnostics,
+		config.Diagnostic{Code: code, Severity: config.Warning, Location: e.origin, Message: message})
+}
+
+func (e *expansion) access(err error) {
+	var access *AccessError
+	if errors.As(err, &access) {
+		e.warn("include_"+string(access.Status), "Include access is unresolved under the current session grants.")
+	} else {
+		e.warn("include_guard_rejected", "Include metadata could not be verified by the native guard.")
+	}
+}
+
+func (e *expansion) directory(dir string) (*parent, Review) {
+	if !ValidPath(dir) {
+		e.warn("include_directory_unsupported", "Directory is outside the supported discovery scope.")
+		return nil, Review{}
+	}
+	ticket, ok := e.grants[dir]
+	if !ok {
+		e.result.Directories = append(e.result.Directories, DirectoryRequest{dir, e.origin})
+		e.warn("include_directory_consent", "Include requires consent to discover this directory.")
+		return nil, Review{}
+	}
+	r, err := e.discovery.session.directoryApproval(ticket, dir)
+	if err != nil {
+		e.access(err)
+		return nil, Review{}
+	}
+	if !e.reserve(DiscoveryDirectories, &e.discovery.dirs, MaxDiscoveryDirectories) {
+		return nil, Review{}
+	}
+	handle, err := e.discovery.session.verifiedDirectory(r, dir)
+	if err != nil {
+		e.access(err)
+		return nil, Review{}
+	}
+	return handle, ticket
+}
+
+func (e *expansion) reserve(resource Resource, used *int, max int) bool {
+	d := e.discovery
+	if *used >= max || d.accounting == nil || !d.accounting.Reserve(resource, 1) {
+		d.exhausted = true
+		e.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
+		return false
+	}
+	*used += 1
+	return true
+}
+
+func (e *expansion) expand(dir string, parts []includeComponent, discovered bool) {
+	if e.discovery.exhausted || e.matchLimit {
+		return
+	}
+	part := parts[0]
+	rest := parts[1:]
+	if !part.glob {
+		if len(rest) == 0 {
+			e.literal(dir, part.name, discovered)
+		} else {
+			e.expand(filepath.Join(dir, part.name), rest, discovered)
+		}
+		return
+	}
+	e.wildcard = true
+	handle, ticket := e.directory(dir)
+	if handle == nil {
+		return
+	}
+	defer e.close(handle)
+	defer e.verifyExpansionDirectory(ticket, dir, len(e.result.Candidates), len(e.result.Directories))
+	var names []directoryName
+	err := handle.listNames(func(entry directoryName) bool {
+		if !e.reserve(DiscoveryEntries, &e.discovery.entries, MaxDiscoveryEntries) {
+			return false
+		}
+		name := entry.name
+		if strings.HasPrefix(name, ".") && !strings.HasPrefix(part.name, ".") {
+			return true
+		}
+		if ok, _ := path.Match(part.name, name); ok {
+			names = append(names, entry)
+		}
+		return true
+	})
+	if err != nil {
+		e.warn("include_enumeration_incomplete", "Guarded directory enumeration did not complete.")
+		return
+	}
+	if e.discovery.exhausted {
+		return
+	}
+	slices.SortFunc(names, func(a, b directoryName) int { return strings.Compare(a.name, b.name) })
+	for _, entry := range names {
+		name := entry.name
+		target := filepath.Join(dir, name)
+		if !utf8.ValidString(name) || !ValidPath(target) {
+			e.warn("include_entry_unsupported", "A matching directory entry has an unsupported path.")
+			if len(rest) == 0 && !e.countMatch() {
+				return
+			}
+			continue
+		}
+		if len(rest) == 0 {
+			e.pinMatch(handle, ticket, target, true, false)
+		} else if entry.kind == directoryEntry {
+			// The listing type is a hint. Every later open revalidates native
+			// directory type, mount boundaries and identity against consent.
+			e.expand(target, rest, true)
+		} else if entry.kind == unresolvedEntry {
+			e.warn("include_entry_unsupported", "A matching intermediate entry cannot be traversed safely.")
+		}
+		if e.discovery.exhausted || e.matchLimit {
+			return
+		}
+	}
+}
+
+// Verify that the enumerated handle still belongs to the consented pathname
+// before releasing results. Candidate review checks the identities again.
+func (e *expansion) verifyExpansionDirectory(ticket Review, path string, candidates, directories int) {
+	if e.discovery.exhausted || e.matchLimit {
+		return
+	}
+	if _, err := e.discovery.session.checkDirectory(ticket, path); err != nil {
+		e.result.Candidates = e.result.Candidates[:candidates]
+		e.result.Directories = e.result.Directories[:directories]
+		e.access(err)
+	}
+}
+
+func (e *expansion) close(dir *parent) {
+	if err := dir.close(); err != nil {
+		e.warn("include_guard_rejected", "The discovery handle could not be closed.")
+	}
+}
+
+func (e *expansion) literal(dir, name string, discovered bool) {
+	target := filepath.Join(dir, name)
+	if _, granted := e.grants[dir]; !discovered && !granted {
+		e.result.Candidates = append(e.result.Candidates, Candidate{Request: FileRequest{Path: target, Origin: e.origin}})
+		return
+	}
+	handle, ticket := e.directory(dir)
+	if handle == nil {
+		return
+	}
+	defer e.close(handle)
+	defer e.verifyExpansionDirectory(ticket, dir, len(e.result.Candidates), len(e.result.Directories))
+	e.pinMatch(handle, ticket, target, false, discovered)
+}
+
+func (e *expansion) countMatch() bool {
+	if e.matches >= MaxIncludeMatches {
+		e.matchLimit = true
+		e.warn("include_match_limit", "Include argument exceeds the per-argument match limit.")
+		return false
+	}
+	e.matches++
+	return true
+}
+
+func (e *expansion) pinMatch(dir *parent, ticket Review, target string, listed, suffix bool) {
+	if listed && !e.countMatch() {
+		return
+	}
+	if !allowedName(target) {
+		e.access(ErrDenied)
+		return
+	}
+	pin, id, err := dir.openFile(filepath.Base(target), false, identity{})
+	if suffix && errors.Is(err, fs.ErrNotExist) {
+		// A missing literal suffix is an ordinary wildcard non-match.
+		return
+	}
+	if err != nil {
+		if suffix && !e.countMatch() {
+			return
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			e.warn("include_missing", "A listed entry or literal Include is missing.")
+		} else {
+			e.access(err)
+		}
+		return
+	}
+	if err := pin.close(); err != nil {
+		e.access(err)
+		return
+	}
+	if suffix && !e.countMatch() {
+		return
+	}
+	req := FileRequest{Path: target, Origin: e.origin, Directory: ticket}
+	e.result.Candidates = append(e.result.Candidates, Candidate{req, id})
+}
