@@ -30,7 +30,7 @@ func TestWindowsDirectoryRecords(t *testing.T) {
 	last := record([]uint16{0xd800}, windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY, 2)
 	binary.LittleEndian.PutUint32(dot, uint32(len(dot)))
 	binary.LittleEndian.PutUint32(first, uint32(len(first)))
-	batch := append(append(dot, first...), last...)
+	batch := append(append(dot, first...), last[:90]...) // The last record needs no padding.
 	var entries []directoryName
 	more, err := inspectWindowsNames(batch, 7, func(entry directoryName) bool {
 		entries = append(entries, entry)
@@ -48,10 +48,59 @@ func TestWindowsDirectoryRecords(t *testing.T) {
 	if err != nil || more || calls != 1 {
 		t.Fatalf("callback cancellation: %t, %d, %v", more, calls, err)
 	}
-	for _, bad := range [][]byte{nil, batch[:88], batch[:len(batch)-7]} {
+	misaligned := append([]byte(nil), batch...)
+	binary.LittleEndian.PutUint32(misaligned, uint32(len(dot)-1))
+	for _, bad := range [][]byte{nil, batch[:88], batch[:len(batch)-1], misaligned} {
 		if _, err := inspectWindowsNames(bad, 7, func(directoryName) bool { return true }); !errors.Is(err, ErrDenied) {
-			t.Fatalf("truncated record was accepted: %v", err)
+			t.Fatalf("malformed record was accepted: %v", err)
 		}
+	}
+}
+
+func TestWindowsDirectoryEnumeration(t *testing.T) {
+	dir := makeDir(t, t.TempDir(), "listing")
+	const name = "entry.conf"
+	writeFixture(t, filepath.Join(dir, name), "Host synthetic\n")
+
+	t.Run("verified listing and identity rejection", func(t *testing.T) {
+		p, err := openParent(dir)
+		if err != nil {
+			t.Fatalf("open guarded directory chain: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := p.close(); err != nil {
+				t.Error(err)
+			}
+		})
+		file, id, err := p.openFile(name, false, identity{})
+		if err != nil {
+			t.Fatalf("open entry for independent identity comparison: %v", err)
+		}
+		if err := file.close(); err != nil {
+			t.Fatal(err)
+		}
+		var entries []directoryName
+		err = p.listNames(func(entry directoryName) bool {
+			entries = append(entries, entry)
+			return true
+		})
+		if err != nil {
+			t.Fatalf("guarded listing failed after %d entries: %v", len(entries), err)
+		}
+		if want := []directoryName{{name: name, id: id}}; !reflect.DeepEqual(entries, want) {
+			t.Fatalf("class 60 record did not match the handle-relative entry: got %+v, want %+v", entries, want)
+		}
+		t.Log("guarded reopen, pre/post identity and change metadata checks, class 60 query and record validation passed")
+
+		p.id.fileID[0] ^= 1
+		called := false
+		err = p.listNames(func(directoryName) bool { called = true; return false })
+		if called || !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "directory identity mismatch") {
+			t.Fatalf("expected identity rejection before the first entry, callback=%t, error=%v", called, err)
+		}
+	})
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("fixture removal after listing and identity rejection: %v", err)
 	}
 }
 
@@ -201,6 +250,19 @@ func TestWindowsDiscoveryListRightAndCleanup(t *testing.T) {
 	if err := d.session.CheckDirectory(grant, dir); err != nil {
 		t.Fatalf("directory metadata access now requires LIST_DIRECTORY: %v", err)
 	}
+	p, err := openParent(dir)
+	if err != nil {
+		t.Fatalf("open guarded metadata chain under listing ACL denial: %v", err)
+	}
+	listed := false
+	err = p.listNames(func(directoryName) bool { listed = true; return false })
+	if closeErr := p.close(); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if listed || !errors.Is(err, windows.STATUS_ACCESS_DENIED) {
+		t.Fatalf("listing ACL did not deny the listing handle: callback=%t, error=%v", listed, err)
+	}
+	t.Logf("expected synthetic listing ACL denial: %v", err)
 	for i := range 2 {
 		got := d.discover(`limited\*.conf`, origin, grants, true)
 		if !expansionHas(got, "include_enumeration_incomplete") || len(got.Candidates) != 0 ||
@@ -209,18 +271,20 @@ func TestWindowsDiscoveryListRightAndCleanup(t *testing.T) {
 		}
 	}
 	removeDenial()
-	p, err := openParent(dir)
-	if err != nil {
-		t.Fatal(err)
+	if denied {
+		t.FailNow()
 	}
-	p.id.fileID[0] ^= 1
-	listed := false
-	err = p.listNames(func(directoryName) bool { listed = true; return false })
+	p, err = openParent(dir)
+	if err != nil {
+		t.Fatalf("open guarded metadata chain after ACL restoration: %v", err)
+	}
+	listed = false
+	err = p.listNames(func(directoryName) bool { listed = true; return true })
 	if closeErr := p.close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	if !errors.Is(err, ErrDenied) || listed {
-		t.Fatalf("reopened directory identity was not enforced: %v", err)
+	if err != nil || !listed {
+		t.Fatalf("listing after ACL restoration: callback=%t, error=%v", listed, err)
 	}
 	stop := DiscoveryEntries
 	a.stop = &stop
@@ -234,6 +298,44 @@ func TestWindowsDiscoveryListRightAndCleanup(t *testing.T) {
 	assertReleased(t, grant)
 	if err := os.Rename(dir, dir+".old"); err != nil {
 		t.Fatalf("handles remained after errors and cancellation: %v", err)
+	}
+	if err := os.RemoveAll(dir + ".old"); err != nil {
+		t.Fatalf("remove fixture after errors and cancellation: %v", err)
+	}
+}
+
+func TestWindowsDirectoryGrantRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		release func(*Session, Review) error
+	}{
+		{"revocation", func(s *Session, grant Review) error { return s.Revoke(grant, Cancelled) }},
+		{"cancellation", func(s *Session, _ Review) error { return s.Cancel() }},
+		{"session closure", func(s *Session, _ Review) error { return s.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, root, req := newSession(t)
+			approveOne(t, s, root)
+			dir := makeDir(t, filepath.Dir(req.Path), "held")
+			grant := grantDirectory(t, s, dir)
+			renamed := dir + ".old"
+			if err := os.Rename(dir, renamed); err == nil {
+				t.Fatal("renamed a directory with an active grant")
+			}
+			if err := os.Remove(dir); err == nil {
+				t.Fatal("deleted an empty directory with an active grant")
+			}
+			if err := tc.release(s, grant); err != nil {
+				t.Fatal(err)
+			}
+			assertReleased(t, grant)
+			if err := os.Rename(dir, renamed); err != nil {
+				t.Fatalf("rename after releasing the grant: %v", err)
+			}
+			if err := os.Remove(renamed); err != nil {
+				t.Fatalf("delete after releasing the grant: %v", err)
+			}
+		})
 	}
 }
 

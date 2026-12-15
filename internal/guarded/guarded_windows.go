@@ -59,7 +59,10 @@ func (f nativeFile) inspect(dir bool) (identity, windows.ByHandleFileInformation
 	h := windows.Handle(f)
 	var info windows.ByHandleFileInformation
 	kind, err := windows.GetFileType(h)
-	if err != nil || kind != windows.FILE_TYPE_DISK {
+	if err != nil {
+		return identity{}, info, errors.Join(ErrDenied, err)
+	}
+	if kind != windows.FILE_TYPE_DISK {
 		return identity{}, info, ErrDenied
 	}
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
@@ -73,7 +76,10 @@ func (f nativeFile) inspect(dir bool) (identity, windows.ByHandleFileInformation
 	var id identity
 	err = windows.GetFileInformationByHandleEx(h, windows.FileIdInfo,
 		(*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)))
-	if err != nil || id.fileID == [16]byte{} {
+	if err != nil {
+		return identity{}, info, errors.Join(ErrDenied, err)
+	}
+	if id.fileID == [16]byte{} {
 		return identity{}, info, ErrDenied
 	}
 	return id, info, nil
@@ -141,8 +147,9 @@ func accountHome() (string, error) {
 var localDiskDevice = regexp.MustCompile(`(?i)^\\Device\\HarddiskVolume[0-9]+$`)
 
 type parent struct {
-	chain []nativeFile
-	id    identity
+	chain    []nativeFile
+	id       identity
+	openName string // Final component, or the verified NT device root for a root-only chain.
 }
 
 func (p *parent) close() error {
@@ -176,11 +183,12 @@ func openParent(path string) (*parent, error) {
 	if !localDiskDevice.MatchString(device) {
 		return nil, ErrDenied
 	}
-	root, err := ntOpen(0, device+`\`, true, false)
+	rootName := device + `\`
+	root, err := ntOpen(0, rootName, true, windows.FILE_TRAVERSE)
 	if err != nil {
 		return nil, err
 	}
-	p := &parent{chain: []nativeFile{root}}
+	p := &parent{chain: []nativeFile{root}, openName: rootName}
 	keep := false
 	defer func() {
 		if !keep {
@@ -202,7 +210,7 @@ func openParent(path string) (*parent, error) {
 	partPath := strings.TrimPrefix(path[len(drive):], `\`)
 	if partPath != "" {
 		for _, part := range strings.Split(partPath, `\`) {
-			dir, err := ntOpen(p.chain[len(p.chain)-1], part, true, false)
+			dir, err := ntOpen(p.chain[len(p.chain)-1], part, true, windows.FILE_TRAVERSE)
 			if err != nil {
 				return nil, err
 			}
@@ -212,6 +220,7 @@ func openParent(path string) (*parent, error) {
 				return nil, ErrDenied
 			}
 			p.id = id
+			p.openName = part
 		}
 	}
 	keep = true
@@ -219,7 +228,11 @@ func openParent(path string) (*parent, error) {
 }
 
 func (p *parent) openFile(name string, read bool, expected identity) (nativeFile, identity, error) {
-	file, err := ntOpen(p.chain[len(p.chain)-1], name, false, read)
+	var access uint32
+	if read {
+		access = windows.FILE_READ_DATA
+	}
+	file, err := ntOpen(p.chain[len(p.chain)-1], name, false, access)
 	if err != nil {
 		return 0, identity{}, err
 	}
@@ -231,7 +244,7 @@ func (p *parent) openFile(name string, read bool, expected identity) (nativeFile
 	return file, id, nil
 }
 
-func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
+func ntOpen(root nativeFile, name string, dir bool, access uint32) (nativeFile, error) {
 	// The pinned x/sys constructor computes a 16-bit byte length. Bound the
 	// UTF-8 input before conversion so adding a UTF-16 NUL cannot overflow.
 	if len(name) > 4096 {
@@ -247,19 +260,15 @@ func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
 		ObjectName:    filename,
 		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
 	}
-	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	access |= windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
 	if dir {
 		// Retained directory handles deny rename/deletion during traversal and use.
-		access |= windows.FILE_TRAVERSE
 		options |= windows.FILE_DIRECTORY_FILE
 	} else {
 		share |= windows.FILE_SHARE_DELETE
 		options |= windows.FILE_NON_DIRECTORY_FILE
-	}
-	if read {
-		access |= windows.FILE_READ_DATA
 	}
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK

@@ -3,6 +3,7 @@ package guarded
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf16"
 	"unsafe"
@@ -10,52 +11,65 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var (
-	reOpenFile           = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReOpenFile")
-	ntQueryDirectoryFile = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryDirectoryFile")
-)
+var ntQueryDirectoryFile = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryDirectoryFile")
 
-// listNames acquires LIST_DIRECTORY on a separate handle to the already
-// verified directory. Review and traversal handles never need that right.
+// listNames acquires LIST_DIRECTORY separately, relative to the retained
+// immediate parent (or using the checked native device for a volume root).
+// ReOpenFile documents a CreateFile handle as input. The guard uses NtCreateFile
+// and can use the same no-reparse, ACL-checked open for the listing handle.
 func (p *parent) listNames(inspect func(directoryName) bool) (err error) {
-	if err := reOpenFile.Find(); err != nil {
-		return err
-	}
 	if err := ntQueryDirectoryFile.Find(); err != nil {
-		return err
+		return fmt.Errorf("resolve NtQueryDirectoryFile: %w", err)
 	}
-	value, _, err := reOpenFile.Call(uintptr(p.chain[len(p.chain)-1]),
-		windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT)
-	if windows.Handle(value) == windows.InvalidHandle {
-		return err
+	var root nativeFile
+	if len(p.chain) > 1 {
+		root = p.chain[len(p.chain)-2]
 	}
-	handle := nativeFile(value)
-	defer func() { err = errors.Join(err, handle.close()) }()
+	handle, err := ntOpen(root, p.openName, true, windows.FILE_LIST_DIRECTORY)
+	if err != nil {
+		var status windows.NTStatus
+		if errors.As(err, &status) {
+			return fmt.Errorf("reopen directory for listing: NtCreateFile NTSTATUS 0x%08x: %w", uint32(status), err)
+		}
+		return fmt.Errorf("reopen directory for listing: %w", err)
+	}
+	defer func() {
+		if closeErr := handle.close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("close directory listing handle: %w", closeErr))
+		}
+	}()
 	before, err := p.directoryStamp(handle)
 	if err != nil {
-		return err
+		return fmt.Errorf("verify listing handle before enumeration: %w", err)
 	}
 	if err := queryWindowsNames(handle, p.id.volume, inspect); err != nil {
 		return err
 	}
 	after, err := p.directoryStamp(handle)
-	if err != nil || before != after {
-		return errors.Join(ErrDenied, err)
+	if err != nil {
+		return fmt.Errorf("verify listing handle after enumeration: %w", err)
+	}
+	if before != after {
+		return fmt.Errorf("directory metadata changed during enumeration: %w", ErrDenied)
 	}
 	return nil
 }
 
 func (p *parent) directoryStamp(handle nativeFile) ([2]int64, error) {
 	id, _, err := handle.inspect(true)
-	if err != nil || id != p.id {
-		return [2]int64{}, errors.Join(ErrDenied, err)
+	if err != nil {
+		return [2]int64{}, fmt.Errorf("inspect directory type and identity: %w", err)
+	}
+	if id != p.id {
+		return [2]int64{}, fmt.Errorf("directory identity mismatch: %w", ErrDenied)
 	}
 	info, err := handle.basicInfo()
-	if err != nil || info.flags&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+	if err != nil {
+		return [2]int64{}, fmt.Errorf("query directory change metadata: %w", err)
+	}
+	if info.flags&windows.FILE_ATTRIBUTE_DIRECTORY == 0 ||
 		info.flags&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DEVICE) != 0 {
-		return [2]int64{}, errors.Join(ErrDenied, err)
+		return [2]int64{}, fmt.Errorf("unexpected directory attributes: %w", ErrDenied)
 	}
 	return [2]int64{info.write, info.change}, nil
 }
@@ -67,6 +81,10 @@ func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryN
 	bytes := unsafe.Slice((*byte)(unsafe.Pointer(&buffer[0])), int(unsafe.Sizeof(buffer)))
 	for {
 		var ioStatus windows.IO_STATUS_BLOCK
+		// ntOpen creates a private, synchronous nonalert handle with SYNCHRONIZE.
+		// The I/O manager completes the request before returning. Use the
+		// syscall's NTSTATUS and use Information only on STATUS_SUCCESS.
+		// A fresh handle starts the scan. Later calls resume it without a filter.
 		result, _, _ := ntQueryDirectoryFile.Call(uintptr(handle), 0, 0, 0,
 			uintptr(unsafe.Pointer(&ioStatus)), uintptr(unsafe.Pointer(&buffer[0])),
 			uintptr(len(bytes)), fileIdExtdDirectoryInformation, 0, 0, 0)
@@ -75,14 +93,18 @@ func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryN
 			return nil
 		case windows.STATUS_SUCCESS:
 			if ioStatus.Information == 0 || ioStatus.Information > uintptr(len(bytes)) {
-				return ErrDenied
+				return fmt.Errorf("NtQueryDirectoryFile: STATUS_SUCCESS with invalid Information size %d: %w",
+					ioStatus.Information, ErrDenied)
 			}
 		default:
-			return status
+			return fmt.Errorf("NtQueryDirectoryFile: NTSTATUS 0x%08x: %w", uint32(status), status)
 		}
 		more, err := inspectWindowsNames(bytes[:ioStatus.Information], volume, inspect)
-		if err != nil || !more {
-			return err
+		if err != nil {
+			return fmt.Errorf("process NtQueryDirectoryFile records: %w", err)
+		}
+		if !more {
+			return nil
 		}
 	}
 }
@@ -93,19 +115,19 @@ func inspectWindowsNames(records []byte, volume uint64, inspect func(directoryNa
 	const attributesOffset, nameLengthOffset, idOffset, nameOffset = 56, 60, 72, 88
 	for {
 		if len(records) < nameOffset {
-			return false, ErrDenied
+			return false, fmt.Errorf("truncated directory record header: %w", ErrDenied)
 		}
 		next := int(binary.LittleEndian.Uint32(records))
 		record := records
 		if next != 0 {
 			if next < nameOffset || next%8 != 0 || next > len(records)-nameOffset {
-				return false, ErrDenied
+				return false, fmt.Errorf("invalid directory record offset: %w", ErrDenied)
 			}
 			record = records[:next]
 		}
 		length := int(binary.LittleEndian.Uint32(record[nameLengthOffset:]))
 		if length <= 0 || length%2 != 0 || length > len(record)-nameOffset {
-			return false, ErrDenied
+			return false, fmt.Errorf("invalid directory record name length: %w", ErrDenied)
 		}
 		name := decodeWindowsEntryName(record[nameOffset : nameOffset+length])
 		if name != "." && name != ".." {

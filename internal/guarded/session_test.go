@@ -40,13 +40,14 @@ func statusIs(t *testing.T, err error, want Status) {
 
 func newSession(t *testing.T) (*Session, Review, FileRequest) {
 	t.Helper()
+	path := newFixture(t)
 	s := new(Session)
+	// Cleanup is LIFO. Close retained handles before TempDir removes the fixture.
 	t.Cleanup(func() {
 		if err := s.Close(); err != nil {
 			t.Error(err)
 		}
 	})
-	path := newFixture(t)
 	root, err := s.SelectRoot(path)
 	if err != nil {
 		t.Fatal(err)
@@ -327,6 +328,7 @@ func TestReplacedRootRevokesDependentIncludes(t *testing.T) {
 }
 
 func TestSessionReplacementCancellationAndClose(t *testing.T) {
+	replacement := newFixture(t)
 	s, root, req := newSession(t)
 	approveOne(t, s, root)
 	dir, err := s.ReviewDirectory(filepath.Dir(req.Path))
@@ -345,7 +347,6 @@ func TestSessionReplacementCancellationAndClose(t *testing.T) {
 	approveOne(t, other, foreign)
 	a := new(testAccounting)
 	statusIs(t, s.Load(foreign, otherReq, a), Invalidated)
-	replacement := newFixture(t)
 	next, err := s.SelectRoot(replacement)
 	if err != nil {
 		t.Fatal(err)

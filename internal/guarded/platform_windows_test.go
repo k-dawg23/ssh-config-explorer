@@ -69,7 +69,7 @@ func TestWindowsPathPolicy(t *testing.T) {
 		}
 		rejectApproval(t, overlong)
 	}
-	if _, err := ntOpen(0, strings.Repeat("a", 32768), false, false); !errors.Is(err, ErrDenied) {
+	if _, err := ntOpen(0, strings.Repeat("a", 32768), false, 0); !errors.Is(err, ErrDenied) {
 		t.Fatal("native name length guard did not reject oversized input")
 	}
 	if !ValidPath(`C:/synthetic dir/config`) || !ValidPath(`c:\synthetic dir\config`) {

@@ -185,9 +185,11 @@ func TestNativeWindowsIncludePaths(t *testing.T) {
 		}
 	}
 	for _, arg := range []string{`C:relative`, `\relative`, `\\server\share\config`, `\\?\C:\config`,
-		`x\file:stream`, `x\NUL.txt`, `x\file.`, `x\folder \file`} {
-		if got := d.Discover(arg, origin, nil); !got.Incomplete || len(got.Candidates) != 0 {
-			t.Fatalf("accepted ambiguous Windows path %q: %+v", arg, got)
+		`x\file:stream`, `x\NUL.txt`, `x\file.`, `x\folder \file`,
+		`x\file:*.conf`, `x\file[:].conf`, `x\file"*.conf`, `x\*.conf.`, `x\*.conf `} {
+		got := d.Discover(arg, origin, nil)
+		if !got.Incomplete || len(got.Candidates) != 0 || !expansionHas(got, "unsupported_include") {
+			t.Fatalf("expected unsupported Windows path %q: %+v", arg, got)
 		}
 	}
 	got := d.Discover(`conf.d\*.conf`, origin, nil)

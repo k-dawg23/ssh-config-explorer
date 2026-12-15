@@ -87,15 +87,16 @@ func interpretInclude(home, argument string) (includePath, string) {
 		}
 		glob := strings.ContainsAny(part, "*?[]")
 		if glob {
+			// Diagnose unsupported glob syntax before checking native path characters.
+			compiled, ok := simpleGlob(part)
+			if !ok {
+				return includePath{}, "invalid_include_pattern"
+			}
 			if runtime.GOOS == "windows" && (strings.ContainsAny(part, ":\"") ||
 				strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ")) {
 				return includePath{}, "unsupported_include"
 			}
-			var ok bool
-			part, ok = simpleGlob(part)
-			if !ok {
-				return includePath{}, "invalid_include_pattern"
-			}
+			part = compiled
 			check = filepath.Join(check, "x")
 		} else {
 			check = filepath.Join(check, part)
