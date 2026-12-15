@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -154,9 +153,6 @@ func TestIncludeTraversalCyclesAndDeniedFile(t *testing.T) {
 }
 
 func TestIncludeTraversalWithGlobAndBudget(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux wildcard semantics")
-	}
 	f := newSuppliedWalk(t, "Include extras/z extras/*.conf extras/z\nInclude extras/*.conf\nUser end\n")
 	root := f.req.Path
 	b := f.file(t, "extras/b.conf", "User b\n")

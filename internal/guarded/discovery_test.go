@@ -1,6 +1,7 @@
 package guarded
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -126,6 +127,47 @@ func TestIncludePathInterpretation(t *testing.T) {
 	}
 }
 
+func TestIncludeHomeWithControlledAccount(t *testing.T) {
+	d, _, _, root, ssh := discoveryFixture(t)
+	origin := originFor(root.Path, 1)
+	account := func() (string, error) { return filepath.Dir(ssh), nil }
+	variable := "HOME"
+	if runtime.GOOS == "windows" {
+		variable = "USERPROFILE"
+	}
+	for _, tc := range []struct {
+		configured string
+		lookup     func() (string, error)
+		want       string
+		code       string
+	}{
+		{d.home, account, d.home, ""},
+		{filepath.Dir(root.Path), account, "", "include_profile_mismatch"},
+		{"", account, "", "include_profile_unavailable"},
+		{d.home, func() (string, error) { return "", errors.New("synthetic lookup failure") }, "", "include_profile_unavailable"},
+	} {
+		t.Setenv(variable, tc.configured)
+		configured, _ := os.UserHomeDir()
+		d.home, d.homeIssue = resolveIncludeHome(configured, tc.lookup)
+		if d.home != tc.want {
+			t.Fatalf("configured %q: unexpected resolved home %q", tc.configured, d.home)
+		}
+		for _, rel := range []string{"probe.conf", "~/probe.conf"} {
+			got := d.Discover(rel, origin, nil)
+			if tc.code != "" {
+				if len(got.Candidates) != 0 || !got.Incomplete || !expansionHas(got, tc.code) {
+					t.Fatalf("configured %q, Include %q: %+v", tc.configured, rel, got)
+				}
+			} else if got.Incomplete || len(got.Candidates) != 1 {
+				t.Fatalf("configured %q, Include %q: %+v", tc.configured, rel, got)
+			}
+		}
+		if got := d.Discover(filepath.Join(filepath.Dir(root.Path), "probe.conf"), origin, nil); got.Incomplete || len(got.Candidates) != 1 {
+			t.Fatalf("absolute Include depended on profile: %+v", got)
+		}
+	}
+}
+
 func TestNativeWindowsIncludePaths(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows native paths")
@@ -155,18 +197,22 @@ func TestNativeWindowsIncludePaths(t *testing.T) {
 }
 
 func TestGuardedIncludeDiscovery(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux wildcard semantics")
-	}
 	d, a, _, root, ssh := discoveryFixture(t)
 	s := d.session
 	origin := originFor(root.Path, 4)
 	conf := makeDir(t, ssh, "conf.d")
-	for _, name := range []string{"b.conf", "A.conf", "a.conf", ".hidden.conf", "no-match"} {
+	names := []string{"b.conf", "A.conf", "a.conf", ".hidden.conf", "no-match"}
+	lowercase := "a.conf"
+	if runtime.GOOS == "windows" {
+		// A normal NTFS directory preserves spelling but aliases case variants.
+		lowercase = "c.conf"
+		names[2] = lowercase
+	}
+	for _, name := range names {
 		writeFixture(t, filepath.Join(conf, name), "Host synthetic\n")
 	}
 	arg := "conf.d/*.conf"
-	got := d.Discover(arg, origin, nil)
+	got := d.discover(arg, origin, nil, true)
 	if !got.Incomplete || !reflect.DeepEqual(got.Directories, []DirectoryRequest{{conf, origin}}) ||
 		len(got.Candidates) != 0 || a.counts != [4]int{} {
 		t.Fatalf("ungranted directory: %+v, %+v", got, a)
@@ -176,15 +222,16 @@ func TestGuardedIncludeDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	grants := map[string]Review{conf: dir}
-	got = d.Discover(arg, origin, grants)
+	got = d.discover(arg, origin, grants, true)
 	if !expansionHas(got, "include_pending") || a.counts != [4]int{} {
 		t.Fatalf("pending directory: %+v, %+v", got, a)
 	}
 	if err := s.ApproveDirectory(dir); err != nil {
 		t.Fatal(err)
 	}
-	got = d.Discover(arg, origin, grants)
-	want := []string{filepath.Join(conf, "A.conf"), filepath.Join(conf, "a.conf"), filepath.Join(conf, "b.conf")}
+	got = d.discover(arg, origin, grants, true)
+	want := []string{filepath.Join(conf, "A.conf"), filepath.Join(conf, lowercase), filepath.Join(conf, "b.conf")}
+	slices.Sort(want)
 	if got.Incomplete || !reflect.DeepEqual(candidatePaths(got), want) ||
 		a.counts != [4]int{0, 0, 1, 5} {
 		t.Fatalf("ordering/accounting: %+v, %+v", got, a)
@@ -205,16 +252,16 @@ func TestGuardedIncludeDiscovery(t *testing.T) {
 	}
 
 	for _, tc := range []struct{ pattern, name string }{
-		{"conf.d/[!Ab].conf", "a.conf"},
+		{"conf.d/[!Ab].conf", lowercase},
 		{"conf.d/?.conf", "A.conf"},
 		{"conf.d/.*.conf", ".hidden.conf"},
 	} {
-		exp := d.Discover(tc.pattern, origin, grants)
+		exp := d.discover(tc.pattern, origin, grants, true)
 		if exp.Incomplete || len(exp.Candidates) == 0 || exp.Candidates[0].Request.Path != filepath.Join(conf, tc.name) {
 			t.Fatalf("%s: %+v", tc.pattern, exp)
 		}
 	}
-	empty := d.Discover("conf.d/z*.conf", origin, grants)
+	empty := d.discover("conf.d/z*.conf", origin, grants, true)
 	if empty.Incomplete || !expansionHas(empty, "include_unmatched") || empty.Diagnostics[0].Severity != config.Info {
 		t.Fatalf("unmatched: %+v", empty)
 	}
@@ -234,7 +281,7 @@ func TestGuardedIncludeDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	counted := a.counts
-	if denied := d.Discover(arg, origin, grants); !denied.Incomplete || !expansionHas(denied, "include_denied") || a.counts != counted {
+	if denied := d.discover(arg, origin, grants, true); !denied.Incomplete || !expansionHas(denied, "include_denied") || a.counts != counted {
 		t.Fatalf("denied grant: %+v, %+v", denied, a)
 	}
 	assertReleased(t, dir, file)
@@ -319,9 +366,6 @@ func TestDiscoveryDirectoryChangesDuringEnumeration(t *testing.T) {
 }
 
 func TestIncludeDiscoveryLimits(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("Linux wildcard semantics")
-	}
 	t.Run("matches", func(t *testing.T) {
 		d, a, _, root, ssh := discoveryFixture(t)
 		origin := originFor(root.Path, 1)
@@ -329,12 +373,12 @@ func TestIncludeDiscoveryLimits(t *testing.T) {
 		for i := 0; i < MaxIncludeMatches; i++ {
 			writeFixture(t, filepath.Join(ssh, fmt.Sprintf("file-%03d", i)), "")
 		}
-		atLimit := d.Discover("file-*", origin, grants)
+		atLimit := d.discover("file-*", origin, grants, true)
 		if atLimit.Incomplete || len(atLimit.Candidates) != MaxIncludeMatches {
 			t.Fatalf("exact match limit: %d, %+v", len(atLimit.Candidates), atLimit.Diagnostics)
 		}
 		writeFixture(t, filepath.Join(ssh, "file-overflow"), "")
-		got := d.Discover("file-*", origin, grants)
+		got := d.discover("file-*", origin, grants, true)
 		if !expansionHas(got, "include_match_limit") || got.stopped || len(got.Candidates) != 0 ||
 			a.counts[DiscoveryEntries] != 2*MaxIncludeMatches+1 {
 			t.Fatalf("match limit: %+v, %+v", got, a)
@@ -348,12 +392,12 @@ func TestIncludeDiscoveryLimits(t *testing.T) {
 			writeFixture(t, filepath.Join(ssh, fmt.Sprintf("counted-%02d", i)), "")
 		}
 		for i := 0; i < MaxDiscoveryEntries/64; i++ {
-			got := d.Discover("unmatched-*", origin, grants)
+			got := d.discover("unmatched-*", origin, grants, true)
 			if got.Incomplete {
 				t.Fatalf("premature exhaustion on round %d: %+v", i, got)
 			}
 		}
-		got := d.Discover("counted-*", origin, grants)
+		got := d.discover("counted-*", origin, grants, true)
 		if !got.stopped || !expansionHas(got, "include_discovery_limit") || len(got.Candidates) != 0 ||
 			a.counts[DiscoveryEntries] != MaxDiscoveryEntries {
 			t.Fatalf("entry limit: %+v, %+v", got, a)
@@ -364,11 +408,11 @@ func TestIncludeDiscoveryLimits(t *testing.T) {
 		origin := originFor(root.Path, 1)
 		grants := map[string]Review{ssh: grantDirectory(t, d.session, ssh)}
 		for i := 0; i < MaxDiscoveryDirectories; i++ {
-			if got := d.Discover("unmatched-*", origin, grants); got.Incomplete {
+			if got := d.discover("unmatched-*", origin, grants, true); got.Incomplete {
 				t.Fatalf("premature exhaustion on round %d: %+v", i, got)
 			}
 		}
-		got := d.Discover("unmatched-*", origin, grants)
+		got := d.discover("unmatched-*", origin, grants, true)
 		if !got.stopped || a.counts[DiscoveryDirectories] != MaxDiscoveryDirectories {
 			t.Fatalf("directory limit: %+v, %+v", got, a)
 		}
@@ -380,7 +424,7 @@ func TestIncludeDiscoveryLimits(t *testing.T) {
 		origin := originFor(root.Path, 1)
 		grants := map[string]Review{ssh: grantDirectory(t, d.session, ssh)}
 		writeFixture(t, filepath.Join(ssh, "entry"), "")
-		got := d.Discover("*", origin, grants)
+		got := d.discover("*", origin, grants, true)
 		if !got.stopped || a.counts[DiscoveryEntries] != 0 || len(got.Candidates) != 0 {
 			t.Fatalf("refused entry reservation: %+v, %+v", got, a)
 		}

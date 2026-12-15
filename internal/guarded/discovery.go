@@ -37,6 +37,12 @@ const (
 type directoryName struct {
 	name string
 	kind entryKind
+	id   identity
+}
+
+type directoryObservation struct {
+	path string
+	id   identity
 }
 
 // Candidate is a path for individual content review. An observed identity is
@@ -66,6 +72,7 @@ type Expansion struct {
 type Discovery struct {
 	session    *Session
 	home       string
+	homeIssue  string
 	accounting Accounting
 	entries    int
 	dirs       int
@@ -74,7 +81,8 @@ type Discovery struct {
 
 func (s *Session) NewDiscovery(accounting Accounting) *Discovery {
 	home, _ := os.UserHomeDir()
-	return &Discovery{session: s, home: home, accounting: accounting}
+	home, issue := resolveIncludeHome(home, accountHome)
+	return &Discovery{session: s, home: home, homeIssue: issue, accounting: accounting}
 }
 
 // Discover expands one argument using only the supplied directory grants.
@@ -82,6 +90,12 @@ func (s *Session) NewDiscovery(accounting Accounting) *Discovery {
 // A literal outside granted scope is returned for individual file review
 // without probing that target.
 func (d *Discovery) Discover(argument string, origin config.Location, grants map[string]Review) Expansion {
+	return d.discover(argument, origin, grants, false)
+}
+
+// The synthetic traversal and native tests can exercise the Windows matcher
+// while reference-dependent wildcard results remain unavailable to callers.
+func (d *Discovery) discover(argument string, origin config.Location, grants map[string]Review, synthetic bool) Expansion {
 	d.session.mu.Lock()
 	defer d.session.mu.Unlock()
 	exp := expansion{discovery: d, origin: origin, grants: grants}
@@ -92,6 +106,10 @@ func (d *Discovery) Discover(argument string, origin config.Location, grants map
 	}
 	target, code := interpretInclude(d.home, argument)
 	if code != "" {
+		if code == "include_profile_unavailable" && d.homeIssue != "" {
+			exp.warn(d.homeIssue, "The configured home differs from the local account profile.")
+			return exp.result
+		}
 		exp.warn(code, "Include path cannot be interpreted within the supported path rules.")
 		return exp.result
 	}
@@ -109,12 +127,12 @@ func (d *Discovery) Discover(argument string, origin config.Location, grants map
 		return exp.result
 	}
 	for _, part := range target.parts {
-		if part.glob && runtime.GOOS == "windows" {
-			exp.warn("include_glob_semantics_unverified", "Native Windows wildcard matching and ordering are unresolved.")
+		if part.glob && runtime.GOOS == "windows" && !synthetic {
+			exp.warn("include_glob_semantics_unverified", "Windows OpenSSH wildcard semantics await native reference verification.")
 			return exp.result
 		}
 	}
-	exp.expand(target.base, target.parts, false)
+	exp.expand(target.base, target.parts, directoryObservation{})
 	if d.exhausted || exp.matchLimit {
 		exp.result.Candidates = nil
 	}
@@ -154,7 +172,7 @@ func (e *expansion) access(err error) {
 	}
 }
 
-func (e *expansion) directory(dir string) (*parent, Review) {
+func (e *expansion) directory(dir string, observed directoryObservation) (*parent, Review) {
 	if !ValidPath(dir) {
 		e.warn("include_directory_unsupported", "Directory is outside the supported discovery scope.")
 		return nil, Review{}
@@ -178,6 +196,10 @@ func (e *expansion) directory(dir string) (*parent, Review) {
 		e.access(err)
 		return nil, Review{}
 	}
+	if observed.id != (identity{}) && !handle.hasDirectory(observed) {
+		e.access(errors.Join(ErrDenied, handle.close()))
+		return nil, Review{}
+	}
 	return handle, ticket
 }
 
@@ -192,7 +214,7 @@ func (e *expansion) reserve(resource Resource, used *int, max int) bool {
 	return true
 }
 
-func (e *expansion) expand(dir string, parts []includeComponent, discovered bool) {
+func (e *expansion) expand(dir string, parts []includeComponent, observed directoryObservation) {
 	if e.discovery.exhausted || e.matchLimit {
 		return
 	}
@@ -200,14 +222,14 @@ func (e *expansion) expand(dir string, parts []includeComponent, discovered bool
 	rest := parts[1:]
 	if !part.glob {
 		if len(rest) == 0 {
-			e.literal(dir, part.name, discovered)
+			e.literal(dir, part.name, observed)
 		} else {
-			e.expand(filepath.Join(dir, part.name), rest, discovered)
+			e.expand(filepath.Join(dir, part.name), rest, observed)
 		}
 		return
 	}
 	e.wildcard = true
-	handle, ticket := e.directory(dir)
+	handle, ticket := e.directory(dir, observed)
 	if handle == nil {
 		return
 	}
@@ -219,6 +241,10 @@ func (e *expansion) expand(dir string, parts []includeComponent, discovered bool
 			return false
 		}
 		name := entry.name
+		if name == "" {
+			e.warn("include_entry_unsupported", "A directory entry has an unsupported native name.")
+			return true
+		}
 		if strings.HasPrefix(name, ".") && !strings.HasPrefix(part.name, ".") {
 			return true
 		}
@@ -246,11 +272,11 @@ func (e *expansion) expand(dir string, parts []includeComponent, discovered bool
 			continue
 		}
 		if len(rest) == 0 {
-			e.pinMatch(handle, ticket, target, true, false)
+			e.pinMatch(handle, ticket, target, entry.id, true, false)
 		} else if entry.kind == directoryEntry {
 			// The listing type is a hint. Every later open revalidates native
 			// directory type, mount boundaries and identity against consent.
-			e.expand(target, rest, true)
+			e.expand(target, rest, directoryObservation{target, entry.id})
 		} else if entry.kind == unresolvedEntry {
 			e.warn("include_entry_unsupported", "A matching intermediate entry cannot be traversed safely.")
 		}
@@ -279,19 +305,20 @@ func (e *expansion) close(dir *parent) {
 	}
 }
 
-func (e *expansion) literal(dir, name string, discovered bool) {
+func (e *expansion) literal(dir, name string, observed directoryObservation) {
 	target := filepath.Join(dir, name)
+	discovered := observed.path != ""
 	if _, granted := e.grants[dir]; !discovered && !granted {
 		e.result.Candidates = append(e.result.Candidates, Candidate{Request: FileRequest{Path: target, Origin: e.origin}})
 		return
 	}
-	handle, ticket := e.directory(dir)
+	handle, ticket := e.directory(dir, observed)
 	if handle == nil {
 		return
 	}
 	defer e.close(handle)
 	defer e.verifyExpansionDirectory(ticket, dir, len(e.result.Candidates), len(e.result.Directories))
-	e.pinMatch(handle, ticket, target, false, discovered)
+	e.pinMatch(handle, ticket, target, identity{}, false, discovered)
 }
 
 func (e *expansion) countMatch() bool {
@@ -304,7 +331,7 @@ func (e *expansion) countMatch() bool {
 	return true
 }
 
-func (e *expansion) pinMatch(dir *parent, ticket Review, target string, listed, suffix bool) {
+func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected identity, listed, suffix bool) {
 	if listed && !e.countMatch() {
 		return
 	}
@@ -330,6 +357,10 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, listed, 
 	}
 	if err := pin.close(); err != nil {
 		e.access(err)
+		return
+	}
+	if expected != (identity{}) && id != expected {
+		e.access(ErrDenied)
 		return
 	}
 	if suffix && !e.countMatch() {

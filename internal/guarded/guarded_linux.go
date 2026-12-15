@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -60,6 +61,14 @@ func validNativePath(path string) bool {
 
 func samePath(a, b string) bool { return a == b }
 
+func accountHome() (string, error) {
+	account, err := user.LookupId(strconv.Itoa(unix.Getuid()))
+	if err != nil {
+		return "", err
+	}
+	return account.HomeDir, nil
+}
+
 const noRedirect = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS |
 	unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
 
@@ -69,6 +78,12 @@ type parent struct {
 }
 
 func (p *parent) close() error { return p.handle.close() }
+
+// Linux listings carry no directory observation identity. The granted
+// directory itself is still verified by the existing openat2 route.
+func (p *parent) hasDirectory(observed directoryObservation) bool {
+	return p.id == observed.id
+}
 
 func openParent(path string) (*parent, error) {
 	root, err := unix.Open("/", unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -218,7 +233,7 @@ func inspectLinuxNames(fd int, inspect func(directoryName) bool) error {
 				case unix.DT_LNK, unix.DT_UNKNOWN:
 					kind = unresolvedEntry
 				}
-				if !inspect(directoryName{names[0], kind}) {
+				if !inspect(directoryName{name: names[0], kind: kind}) {
 					return nil
 				}
 			}

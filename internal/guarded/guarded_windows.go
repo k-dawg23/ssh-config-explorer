@@ -39,6 +39,22 @@ type snapshot struct {
 	change int64
 }
 
+type basicFileInfo struct {
+	creation int64
+	access   int64
+	write    int64
+	change   int64
+	flags    uint32
+	padding  uint32
+}
+
+func (f nativeFile) basicInfo() (basicFileInfo, error) {
+	var info basicFileInfo
+	err := windows.GetFileInformationByHandleEx(windows.Handle(f), windows.FileBasicInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	return info, err
+}
+
 func (f nativeFile) inspect(dir bool) (identity, windows.ByHandleFileInformation, error) {
 	h := windows.Handle(f)
 	var info windows.ByHandleFileInformation
@@ -68,16 +84,7 @@ func (f nativeFile) snapshot() (snapshot, error) {
 	if err != nil {
 		return snapshot{}, err
 	}
-	var basic struct {
-		creation int64
-		access   int64
-		write    int64
-		change   int64
-		flags    uint32
-		padding  uint32
-	}
-	err = windows.GetFileInformationByHandleEx(windows.Handle(f), windows.FileBasicInfo,
-		(*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)))
+	basic, err := f.basicInfo()
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -122,6 +129,15 @@ func validNativePath(path string) bool {
 
 func samePath(a, b string) bool { return strings.EqualFold(a, b) }
 
+func accountHome() (string, error) {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return "", err
+	}
+	defer token.Close()
+	return token.GetUserProfileDirectory()
+}
+
 var localDiskDevice = regexp.MustCompile(`(?i)^\\Device\\HarddiskVolume[0-9]+$`)
 
 type parent struct {
@@ -135,6 +151,16 @@ func (p *parent) close() error {
 		err = errors.Join(err, p.chain[i].close())
 	}
 	return err
+}
+
+func (p *parent) hasDirectory(observed directoryObservation) bool {
+	// openParent retains the native volume root and one handle per component.
+	depth := strings.Count(observed.path[len(filepath.VolumeName(observed.path)):], `\`)
+	if depth >= len(p.chain) {
+		return false
+	}
+	id, _, err := p.chain[depth].inspect(true)
+	return err == nil && id == observed.id
 }
 
 func openParent(path string) (*parent, error) {
@@ -240,11 +266,11 @@ func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
 	err = windows.NtCreateFile(&handle, access, &attributes, &status, nil, 0, share,
 		windows.FILE_OPEN, options, 0, 0)
 	if err != nil {
+		var native windows.NTStatus
+		if errors.As(err, &native) {
+			err = errors.Join(err, native.Errno())
+		}
 		return 0, fmt.Errorf("open guarded handle: %w", err)
 	}
 	return nativeFile(handle), nil
 }
-
-// Windows wildcard processing remains unresolved until native case matching and
-// ordering can be established. These operations fail closed until then.
-func (p *parent) listNames(func(directoryName) bool) error { return ErrDenied }

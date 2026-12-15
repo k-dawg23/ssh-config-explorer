@@ -161,7 +161,7 @@ func (w *includeWalk) include(occurrence int, source config.Source, directive co
 	}
 	chain := append(append([]config.Location(nil), source.IncludeChain...), origin)
 	for _, argument := range directive.Record.Arguments {
-		expansion := w.discovery.Discover(argument, origin, w.directories)
+		expansion := w.discovery.discover(argument, origin, w.directories, w.supplied != nil)
 		w.result.Includes = append(w.result.Includes, IncludeExpansion{occurrence, origin, argument, expansion})
 		for _, diag := range expansion.Diagnostics {
 			w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})
