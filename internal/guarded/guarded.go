@@ -1,17 +1,32 @@
-// Package guarded provides exact-file approval and bounded native reads.
+// Package guarded provides session authorisation and guarded configuration access.
 package guarded
 
 import (
 	"errors"
-	"io"
 	"path/filepath"
-	"strings"
 	"sync"
 )
 
 const MaxPrefix = 4096
+const MaxPathDepth = 64
 
 var ErrDenied = errors.New("guarded file access denied")
+
+const lookupUnverifiedMessage = "Linux requires verified case-sensitive lookup in every containing directory."
+
+var errLookupUnverified = errors.New("case-sensitive directory lookup could not be verified")
+
+var (
+	errAliasUnverified = errors.New("native Windows name or alias metadata could not be verified")
+	errAliasChanged    = errors.New("native Windows name or alias metadata changed")
+)
+
+func aliasMessage(status Status) string {
+	if status == AliasChanged {
+		return "Windows path or alias metadata changed. A fresh access decision is required."
+	}
+	return "Windows name, case or volume metadata could not rule out a sensitive resource."
+}
 
 // ValidPath validates the spelling of a native absolute path without filesystem I/O.
 func ValidPath(path string) bool {
@@ -19,7 +34,7 @@ func ValidPath(path string) bool {
 }
 
 func validParts(parts []string) bool {
-	if len(parts) == 0 || len(parts) > 64 {
+	if len(parts) == 0 || len(parts) > MaxPathDepth {
 		return false
 	}
 	for _, part := range parts {
@@ -30,38 +45,39 @@ func validParts(parts []string) bool {
 	return true
 }
 
-func allowedName(path string) bool {
-	name := strings.ToLower(filepath.Base(path))
-	if strings.HasPrefix(name, "id_") || strings.HasPrefix(name, "ssh_host_") ||
-		strings.HasSuffix(name, ".pub") || strings.HasSuffix(name, ".pem") ||
-		strings.HasSuffix(name, ".key") || strings.HasSuffix(name, ".ppk") {
-		return false
-	}
-	switch name {
-	case "authorized_keys", "authorized_keys2", "known_hosts", "known_hosts.old",
-		"known_hosts2", "ssh_known_hosts", "ssh_known_hosts2", "sshrc", "rc":
-		return false
-	default:
-		return true
-	}
+// approval pins one file identity and its parent for review. The session
+// grants content permission separately. Close releases both native pins.
+type approval struct {
+	mu       sync.Mutex
+	path     string
+	parent   identity
+	file     identity
+	pin      nativeFile
+	scope    *parent
+	evidence candidateEvidence
 }
 
-// Approval pins one file identity and its parent. Close releases the identity.
-// The caller must obtain explicit consent and apply any session-specific resource
-// and scope exclusions before calling Approve.
-type Approval struct {
-	mu     sync.Mutex
-	path   string
-	parent identity
-	file   identity
-	pin    nativeFile
-	scope  *parent
+func closeCandidatePin(pin nativeFile) error {
+	if pin == 0 {
+		return nil
+	}
+	return pin.close()
 }
 
-// Approve records the identity using metadata access. It reads no file data.
-func Approve(path string) (*Approval, error) {
+// pinFile records the identity using metadata access. It reads no file data.
+func pinFile(path string) (*approval, error) {
+	return pinCandidate(path, nil)
+}
+
+func pinCandidate(path string, excluded *sensitivePaths) (*approval, error) {
 	if !ValidPath(path) || !allowedName(path) {
 		return nil, ErrDenied
+	}
+	if excluded != nil && excluded.full {
+		return nil, &AccessError{Status: BudgetExhausted}
+	}
+	if excluded.blocksReference(path) {
+		return nil, &AccessError{Status: ResourceExcluded}
 	}
 	path = filepath.Clean(path)
 	scope, err := openParent(filepath.Dir(path))
@@ -70,32 +86,40 @@ func Approve(path string) (*Approval, error) {
 	}
 	pin, id, err := scope.openFile(filepath.Base(path), false, identity{})
 	if err != nil {
-		scope.close()
-		return nil, err
+		return nil, errors.Join(err, scope.close())
 	}
-	return &Approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope}, nil
+	var evidence candidateEvidence
+	if err = excluded.checkObject(id); err == nil {
+		evidence, err = scope.resourceEvidence(pin, path)
+		if err == nil {
+			_, err = evidence.screen(excluded, &pin)
+		}
+	}
+	if err != nil {
+		return nil, errors.Join(ErrDenied, err, closeCandidatePin(pin), scope.close())
+	}
+	if err := scope.keepIdentityPin(); err != nil {
+		return nil, errors.Join(err, pin.close(), scope.close())
+	}
+	return &approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope, evidence: evidence}, nil
 }
 
-func (a *Approval) Close() error {
+func (a *approval) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.pin == 0 {
 		return nil
 	}
-	err := a.pin.close()
+	err := errors.Join(a.pin.close(), a.scope.close())
 	a.pin = 0
-	a.scope.close()
 	a.scope = nil
 	return err
 }
 
-// ReadPrefix reads at most limit bytes after revalidating the approved path,
-// parent and file on native handles. A caller must classify and account for the
-// result before admitting content.
-func (a *Approval) ReadPrefix(path string, limit int) ([]byte, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.pin == 0 || limit < 1 || limit > MaxPrefix || !ValidPath(path) || !allowedName(path) {
+// verifiedParent requires the approval lock. Keep the returned parent live
+// through the handle-relative open.
+func (a *approval) verifiedParent(path string) (*parent, error) {
+	if a.pin == 0 || !ValidPath(path) || !allowedName(path) {
 		return nil, ErrDenied
 	}
 	path = filepath.Clean(path)
@@ -106,27 +130,45 @@ func (a *Approval) ReadPrefix(path string, limit int) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer scope.close()
 	if scope.id != a.parent {
-		return nil, ErrDenied
+		return nil, errors.Join(ErrDenied, scope.close())
 	}
-	handle, _, err := scope.openFile(filepath.Base(path), true, a.file)
+	if err := scope.verifyScope(a.scope); err != nil {
+		return nil, errors.Join(err, scope.close())
+	}
+	return scope, nil
+}
+
+func (a *approval) verifyCandidate(path string, excluded *sensitivePaths) (err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	scope, err := a.verifiedParent(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer handle.close()
-	before, err := handle.snapshot()
-	if err != nil || before.id != a.file {
-		return nil, ErrDenied
+	defer func() { err = errors.Join(err, scope.close()) }()
+	file, id, err := scope.openFile(filepath.Base(path), false, identity{})
+	if err != nil {
+		return err
 	}
-	prefix := make([]byte, limit)
-	n, err := io.ReadFull(handle, prefix)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, err
+	defer func() { err = errors.Join(err, closeCandidatePin(file)) }()
+	if id != a.file {
+		return ErrDenied
 	}
-	after, err := handle.snapshot()
-	if err != nil || after != before {
-		return nil, ErrDenied
+	if err := excluded.checkObject(id); err != nil {
+		return err
 	}
-	return prefix[:n:n], nil
+	evidence, err := a.verifyEvidence(scope, file, path)
+	if err == nil && excluded != nil {
+		_, err = evidence.screen(excluded, &file)
+	}
+	return err
+}
+
+func (a *approval) verifyEvidence(scope *parent, file nativeFile, path string) (candidateEvidence, error) {
+	evidence, err := scope.resourceEvidence(file, path)
+	if err != nil {
+		return evidence, err
+	}
+	return evidence, evidence.verify(a.evidence)
 }

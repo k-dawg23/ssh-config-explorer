@@ -27,10 +27,7 @@ func (f nativeFile) Read(b []byte) (int, error) {
 	return int(n), err
 }
 
-type identity struct {
-	volume uint64
-	fileID [16]byte
-}
+type identity = windowsIdentity
 
 type snapshot struct {
 	id     identity
@@ -39,11 +36,30 @@ type snapshot struct {
 	change int64
 }
 
+type basicFileInfo struct {
+	creation int64
+	access   int64
+	write    int64
+	change   int64
+	flags    uint32
+	padding  uint32
+}
+
+func (f nativeFile) basicInfo() (basicFileInfo, error) {
+	var info basicFileInfo
+	err := windows.GetFileInformationByHandleEx(windows.Handle(f), windows.FileBasicInfo,
+		(*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	return info, err
+}
+
 func (f nativeFile) inspect(dir bool) (identity, windows.ByHandleFileInformation, error) {
 	h := windows.Handle(f)
 	var info windows.ByHandleFileInformation
 	kind, err := windows.GetFileType(h)
-	if err != nil || kind != windows.FILE_TYPE_DISK {
+	if err != nil {
+		return identity{}, info, errors.Join(ErrDenied, err)
+	}
+	if kind != windows.FILE_TYPE_DISK {
 		return identity{}, info, ErrDenied
 	}
 	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
@@ -57,7 +73,10 @@ func (f nativeFile) inspect(dir bool) (identity, windows.ByHandleFileInformation
 	var id identity
 	err = windows.GetFileInformationByHandleEx(h, windows.FileIdInfo,
 		(*byte)(unsafe.Pointer(&id)), uint32(unsafe.Sizeof(id)))
-	if err != nil || id.fileID == [16]byte{} {
+	if err != nil {
+		return identity{}, info, errors.Join(ErrDenied, err)
+	}
+	if id.fileID == [16]byte{} {
 		return identity{}, info, ErrDenied
 	}
 	return id, info, nil
@@ -68,16 +87,7 @@ func (f nativeFile) snapshot() (snapshot, error) {
 	if err != nil {
 		return snapshot{}, err
 	}
-	var basic struct {
-		creation int64
-		access   int64
-		write    int64
-		change   int64
-		flags    uint32
-		padding  uint32
-	}
-	err = windows.GetFileInformationByHandleEx(windows.Handle(f), windows.FileBasicInfo,
-		(*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic)))
+	basic, err := f.basicInfo()
 	if err != nil {
 		return snapshot{}, err
 	}
@@ -122,37 +132,63 @@ func validNativePath(path string) bool {
 
 func samePath(a, b string) bool { return strings.EqualFold(a, b) }
 
+func accountHome() (string, error) {
+	token, err := windows.OpenCurrentProcessToken()
+	if err != nil {
+		return "", err
+	}
+	defer token.Close()
+	return token.GetUserProfileDirectory()
+}
+
 var localDiskDevice = regexp.MustCompile(`(?i)^\\Device\\HarddiskVolume[0-9]+$`)
 
 type parent struct {
-	chain []nativeFile
-	id    identity
+	chain    []nativeFile
+	id       identity
+	openName string // Final component, or the verified NT device root for a root-only chain.
+	drive    string
+	device   string
+	route    windowsRoute
+	parts    []string
 }
 
-func (p *parent) close() {
+func (p *parent) close() error {
+	var err error
 	for i := len(p.chain) - 1; i >= 0; i-- {
-		_ = p.chain[i].close()
+		err = errors.Join(err, p.chain[i].close())
 	}
+	return err
+}
+
+// Windows retains the guarded handle chain to pin the reviewed route.
+func (p *parent) keepIdentityPin() error { return nil }
+
+func (p *parent) verifyObservedDirectory(observed directoryObservation) error {
+	// openParent retains the native volume root and one handle per component.
+	depth := strings.Count(observed.path[len(filepath.VolumeName(observed.path)):], `\`)
+	if depth >= len(p.chain) {
+		return ErrDenied
+	}
+	id, _, err := p.chain[depth].inspect(true)
+	if err != nil || id != observed.id {
+		return ErrDenied
+	}
+	return p.route.dirs[depth].names.corroborate(observed.names)
 }
 
 func openParent(path string) (*parent, error) {
 	drive := filepath.VolumeName(path)
-	if windows.GetDriveType(windows.StringToUTF16Ptr(drive+`\`)) != windows.DRIVE_FIXED {
+	device := fixedWindowsDevice(drive)
+	if device == "" {
 		return nil, ErrDenied
 	}
-	target := make([]uint16, 4096)
-	if _, err := windows.QueryDosDevice(windows.StringToUTF16Ptr(drive), &target[0], uint32(len(target))); err != nil {
-		return nil, err
-	}
-	device := windows.UTF16ToString(target)
-	if !localDiskDevice.MatchString(device) {
-		return nil, ErrDenied
-	}
-	root, err := ntOpen(0, device+`\`, true, false)
+	rootName := device + `\`
+	root, err := ntOpen(0, rootName, true, windows.FILE_TRAVERSE)
 	if err != nil {
 		return nil, err
 	}
-	p := &parent{chain: []nativeFile{root}}
+	p := &parent{chain: []nativeFile{root}, openName: rootName, drive: drive, device: device}
 	keep := false
 	defer func() {
 		if !keep {
@@ -173,8 +209,9 @@ func openParent(path string) (*parent, error) {
 	p.id = rootID
 	partPath := strings.TrimPrefix(path[len(drive):], `\`)
 	if partPath != "" {
-		for _, part := range strings.Split(partPath, `\`) {
-			dir, err := ntOpen(p.chain[len(p.chain)-1], part, true, false)
+		p.parts = strings.Split(partPath, `\`)
+		for _, part := range p.parts {
+			dir, err := ntOpen(p.chain[len(p.chain)-1], part, true, windows.FILE_TRAVERSE)
 			if err != nil {
 				return nil, err
 			}
@@ -184,14 +221,23 @@ func openParent(path string) (*parent, error) {
 				return nil, ErrDenied
 			}
 			p.id = id
+			p.openName = part
 		}
+	}
+	p.route, err = p.readRoute()
+	if err != nil {
+		return nil, err
 	}
 	keep = true
 	return p, nil
 }
 
 func (p *parent) openFile(name string, read bool, expected identity) (nativeFile, identity, error) {
-	file, err := ntOpen(p.chain[len(p.chain)-1], name, false, read)
+	var access uint32
+	if read {
+		access = windows.FILE_READ_DATA
+	}
+	file, err := ntOpen(p.chain[len(p.chain)-1], name, false, access)
 	if err != nil {
 		return 0, identity{}, err
 	}
@@ -203,7 +249,7 @@ func (p *parent) openFile(name string, read bool, expected identity) (nativeFile
 	return file, id, nil
 }
 
-func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
+func ntOpen(root nativeFile, name string, dir bool, access uint32) (nativeFile, error) {
 	// The pinned x/sys constructor computes a 16-bit byte length. Bound the
 	// UTF-8 input before conversion so adding a UTF-16 NUL cannot overflow.
 	if len(name) > 4096 {
@@ -219,26 +265,33 @@ func ntOpen(root nativeFile, name string, dir, read bool) (nativeFile, error) {
 		ObjectName:    filename,
 		Attributes:    windows.OBJ_CASE_INSENSITIVE | windows.OBJ_DONT_REPARSE,
 	}
-	access := uint32(windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE)
+	access |= windows.FILE_READ_ATTRIBUTES | windows.SYNCHRONIZE
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE)
 	options := uint32(windows.FILE_OPEN_REPARSE_POINT | windows.FILE_SYNCHRONOUS_IO_NONALERT)
 	if dir {
 		// Retained directory handles deny rename/deletion during traversal and use.
-		access |= windows.FILE_TRAVERSE
 		options |= windows.FILE_DIRECTORY_FILE
 	} else {
-		share |= windows.FILE_SHARE_DELETE
+		// A review pin allows replacement so identity can be invalidated.
+		// During data access, deny DELETE-sharing for documented renames
+		// and short-name setters requiring DELETE access.
+		if access&windows.FILE_READ_DATA == 0 {
+			share |= windows.FILE_SHARE_DELETE
+		}
 		options |= windows.FILE_NON_DIRECTORY_FILE
-	}
-	if read {
-		access |= windows.FILE_READ_DATA
 	}
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&handle, access, &attributes, &status, nil, 0, share,
+	err = createWindowsFile(&handle, access, &attributes, &status, nil, 0, share,
 		windows.FILE_OPEN, options, 0, 0)
 	if err != nil {
+		var native windows.NTStatus
+		if errors.As(err, &native) {
+			err = errors.Join(err, native.Errno())
+		}
 		return 0, fmt.Errorf("open guarded handle: %w", err)
 	}
 	return nativeFile(handle), nil
 }
+
+var createWindowsFile = windows.NtCreateFile
