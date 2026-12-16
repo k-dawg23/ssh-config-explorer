@@ -182,9 +182,14 @@ func TestNativeWindowsIncludePaths(t *testing.T) {
 		t.Fatalf("Windows lexing: %+v", src)
 	}
 	for i, want := range []string{filepath.Join(ssh, "conf.d", "one.conf"), `C:\Synthetic Home\config`} {
+		before := a.counts
 		got := d.Discover(src.Directives[0].Record.Arguments[i], origin, nil)
 		if !reflect.DeepEqual(candidatePaths(got), []string{want}) {
 			t.Fatalf("Windows literal: %+v", got)
+		}
+		before[FileAttempts]++
+		if a.counts != before {
+			t.Fatalf("Windows literal accounting: got %+v, want %+v", a.counts, before)
 		}
 	}
 	for _, arg := range []string{`C:relative`, `\relative`, `\\server\share\config`, `\\?\C:\config`,
@@ -195,8 +200,13 @@ func TestNativeWindowsIncludePaths(t *testing.T) {
 			t.Fatalf("expected unsupported Windows path %q: %+v", arg, got)
 		}
 	}
+	before := a.counts
+	if before[FileAttempts] != 2 || before[InputBytes] != 0 {
+		t.Fatalf("literal discovery accounting: %+v", a.counts)
+	}
 	got := d.Discover(`conf.d\*.conf`, origin, nil)
-	if !got.Incomplete || !expansionHas(got, "include_glob_semantics_unverified") || a.counts != [4]int{} {
+	if !got.Incomplete || len(got.Candidates) != 0 || len(got.Directories) != 0 ||
+		!expansionHas(got, "include_glob_semantics_unverified") || a.counts != before || a.counts[InputBytes] != 0 {
 		t.Fatalf("Windows wildcard without native case/order evidence: %+v, %+v", got, a)
 	}
 }

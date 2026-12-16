@@ -16,6 +16,48 @@ func symlinkUnavailable(err error) bool {
 	return errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
 }
 
+func TestConcurrentSubstitution(t *testing.T) {
+	path := newFixture(t)
+	a := approvedFixture(t, path)
+	original, replacement := path+".original", path+".replacement"
+	writeFixture(t, replacement, "Host replacement.example\n")
+
+	// A data handle denies DELETE sharing during the guarded read. A review
+	// pin alone permits replacement so that stale consent can be detected.
+	a.mu.Lock()
+	scope, err := a.verifiedParent(path)
+	a.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = scope.close() })
+	reader, _, err := scope.openFile(filepath.Base(path), true, a.file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, original); !errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
+		_ = reader.close()
+		t.Fatalf("rename while data handle is open: expected sharing violation, got %v", err)
+	}
+	if err := reader.close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, original); err != nil {
+		t.Fatalf("rename after data handle closed: %v", err)
+	}
+	if err := os.Rename(replacement, path); err != nil {
+		t.Fatalf("install synthetic replacement: %v", err)
+	}
+	rejectRead(t, a, path)
+
+	// Establish that the replacement exists and is readable after new review.
+	fresh := approvedFixture(t, path)
+	data, err := fresh.readPrefix(path, MaxPrefix)
+	if err != nil || string(data) != "Host replacement.example\n" {
+		t.Fatalf("fresh approval did not read replacement: %q, %v", data, err)
+	}
+}
+
 func rejectDirectorySubstitution(t *testing.T, s *Session, dir, file Review, req FileRequest) {
 	t.Helper()
 	base := filepath.Dir(req.Path)

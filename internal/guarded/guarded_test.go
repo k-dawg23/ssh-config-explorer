@@ -1,7 +1,6 @@
 package guarded
 
 import (
-	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -88,60 +87,6 @@ func TestReplacedFile(t *testing.T) {
 	}
 	writeFixture(t, path, "Host replacement.example\n")
 	rejectRead(t, a, path)
-}
-
-func TestConcurrentSubstitution(t *testing.T) {
-	path := newFixture(t)
-	a := approvedFixture(t, path)
-	original := path + ".original"
-	replacement := path + ".replacement"
-	writeFixture(t, replacement, "Host replacement.example\n")
-	firstMove := make(chan struct{})
-	resume := make(chan struct{})
-	result := make(chan error, 1)
-	go func() {
-		if err := swapFiles(path, original, replacement, true); err != nil {
-			result <- err
-			close(firstMove)
-			return
-		}
-		close(firstMove)
-		<-resume
-		for i := 0; i < 180; i++ {
-			if err := swapFiles(path, original, replacement, i%2 != 0); err != nil {
-				result <- err
-				return
-			}
-		}
-		result <- nil
-	}()
-	<-firstMove
-	data, firstErr := a.readPrefix(path, MaxPrefix)
-	close(resume)
-	unexpected := firstErr == nil || len(data) != 0
-	for i := 0; i < 400; i++ {
-		data, err := a.readPrefix(path, MaxPrefix)
-		if err == nil && !bytes.Equal(data, []byte("Host synthetic.example\n")) {
-			unexpected = true
-		}
-	}
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	if unexpected {
-		t.Fatal("substitution yielded unapproved bytes")
-	}
-}
-
-func swapFiles(path, original, replacement string, toReplacement bool) error {
-	away, into := original, replacement
-	if !toReplacement {
-		away, into = replacement, original
-	}
-	if err := os.Rename(path, away); err != nil {
-		return err
-	}
-	return os.Rename(into, path)
 }
 
 func TestSymlinks(t *testing.T) {

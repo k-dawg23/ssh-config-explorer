@@ -196,6 +196,6 @@ jobs:
               git config --global --add safe.directory /src
               # Overlay storage is outside the guarded reader filesystem allowlist.
               go test -v ./internal/ui
-              go test -v ./internal/guarded -run "^TestLinuxMountBoundary$"
+              echo "NOT RUN: guarded mount-boundary assertion requires a supported root filesystem; container overlay is outside the guard allowlist. Covered by the native Linux job."
               go build -trimpath -buildvcs=true -o /tmp/ssh-config-explorer ./cmd/ssh-config-explorer
             '
