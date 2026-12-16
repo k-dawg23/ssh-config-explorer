@@ -13,11 +13,16 @@ import (
 
 var ntQueryDirectoryFile = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtQueryDirectoryFile")
 
+const (
+	fileIdExtdDirectoryInformation     = 60
+	fileIdExtdBothDirectoryInformation = 63
+)
+
 // listNames acquires LIST_DIRECTORY separately, relative to the retained
 // immediate parent (or using the checked native device for a volume root).
 // ReOpenFile documents a CreateFile handle as input. The guard uses NtCreateFile
 // and can use the same no-reparse, ACL-checked open for the listing handle.
-func (p *parent) listNames(inspect func(directoryName) bool) (err error) {
+func (p *parent) listNames(inspect func(directoryName) bool, corroborate bool) (err error) {
 	if err := ntQueryDirectoryFile.Find(); err != nil {
 		return fmt.Errorf("resolve NtQueryDirectoryFile: %w", err)
 	}
@@ -42,7 +47,11 @@ func (p *parent) listNames(inspect func(directoryName) bool) (err error) {
 	if err != nil {
 		return fmt.Errorf("verify listing handle before enumeration: %w", err)
 	}
-	if err := queryWindowsNames(handle, p.id.volume, inspect); err != nil {
+	class := fileIdExtdDirectoryInformation
+	if corroborate {
+		class = fileIdExtdBothDirectoryInformation
+	}
+	if err := queryWindowsNames(handle, p.id.volume, class, inspect); err != nil {
 		return err
 	}
 	after, err := p.directoryStamp(handle)
@@ -74,8 +83,7 @@ func (p *parent) directoryStamp(handle nativeFile) ([2]int64, error) {
 	return [2]int64{info.write, info.change}, nil
 }
 
-func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryName) bool) error {
-	const fileIdExtdDirectoryInformation = 60 // FILE_INFORMATION_CLASS
+func queryWindowsNames(handle nativeFile, volume uint64, class int, inspect func(directoryName) bool) error {
 	// The record ABI requires 8-byte alignment. Read at most 8 KiB per call.
 	var buffer [1024]uint64
 	bytes := unsafe.Slice((*byte)(unsafe.Pointer(&buffer[0])), int(unsafe.Sizeof(buffer)))
@@ -87,7 +95,7 @@ func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryN
 		// A fresh handle starts the scan. Later calls resume it without a filter.
 		result, _, _ := ntQueryDirectoryFile.Call(uintptr(handle), 0, 0, 0,
 			uintptr(unsafe.Pointer(&ioStatus)), uintptr(unsafe.Pointer(&buffer[0])),
-			uintptr(len(bytes)), fileIdExtdDirectoryInformation, 0, 0, 0)
+			uintptr(len(bytes)), uintptr(class), 0, 0, 0)
 		switch status := windows.NTStatus(result); status {
 		case windows.STATUS_NO_MORE_FILES:
 			return nil
@@ -97,9 +105,12 @@ func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryN
 					ioStatus.Information, ErrDenied)
 			}
 		default:
+			if class == fileIdExtdBothDirectoryInformation && (status == windows.STATUS_INVALID_INFO_CLASS || status == windows.STATUS_NOT_SUPPORTED) {
+				return errAliasUnverified
+			}
 			return fmt.Errorf("NtQueryDirectoryFile: NTSTATUS 0x%08x: %w", uint32(status), status)
 		}
-		more, err := inspectWindowsNames(bytes[:ioStatus.Information], volume, inspect)
+		more, err := inspectWindowsNames(bytes[:ioStatus.Information], volume, class, inspect)
 		if err != nil {
 			return fmt.Errorf("process NtQueryDirectoryFile records: %w", err)
 		}
@@ -109,10 +120,15 @@ func queryWindowsNames(handle nativeFile, volume uint64, inspect func(directoryN
 	}
 }
 
-// inspectWindowsNames parses FILE_ID_EXTD_DIR_INFORMATION records. Each
-// record carries the primary name and the same 128-bit ID as FileIdInfo.
-func inspectWindowsNames(records []byte, volume uint64, inspect func(directoryName) bool) (bool, error) {
-	const attributesOffset, nameLengthOffset, idOffset, nameOffset = 56, 60, 72, 88
+// Both layouts carry primary names and 128-bit IDs. Class 63 adds a DOS name
+// slot before the primary name. Only primary names participate in expansion.
+func inspectWindowsNames(records []byte, volume uint64, class int, inspect func(directoryName) bool) (bool, error) {
+	const attributesOffset, nameLengthOffset, idOffset, idEnd = 56, 60, 72, 88
+	const shortLengthOffset, shortNameOffset, shortNameEnd = 88, 90, 114
+	nameOffset := idEnd
+	if class == fileIdExtdBothDirectoryInformation {
+		nameOffset = shortNameEnd
+	}
 	for {
 		if len(records) < nameOffset {
 			return false, fmt.Errorf("truncated directory record header: %w", ErrDenied)
@@ -132,9 +148,22 @@ func inspectWindowsNames(records []byte, volume uint64, inspect func(directoryNa
 		name := decodeWindowsEntryName(record[nameOffset : nameOffset+length])
 		if name != "." && name != ".." {
 			entry := directoryName{name: name, id: identity{volume: volume}}
-			copy(entry.id.fileID[:], record[idOffset:nameOffset])
+			copy(entry.id.fileID[:], record[idOffset:idEnd])
 			if entry.id.fileID == [16]byte{} {
 				entry.name = ""
+			}
+			if class == fileIdExtdBothDirectoryInformation && entry.name != "" {
+				entry.names = windowsNames{primary: entry.name}
+				shortLength := int(record[shortLengthOffset])
+				switch {
+				case shortLength == 0:
+					entry.names.state = alternateAbsent
+				case shortLength%2 == 0 && shortLength <= shortNameEnd-shortNameOffset:
+					short := decodeWindowsEntryName(record[shortNameOffset : shortNameOffset+shortLength])
+					if couldBeDOSName(short) {
+						entry.names.alternate, entry.names.state = short, alternatePresent
+					}
+				}
 			}
 			attributes := binary.LittleEndian.Uint32(record[attributesOffset:])
 			switch {

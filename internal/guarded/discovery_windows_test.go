@@ -32,7 +32,7 @@ func TestWindowsDirectoryRecords(t *testing.T) {
 	binary.LittleEndian.PutUint32(first, uint32(len(first)))
 	batch := append(append(dot, first...), last[:90]...) // The last record needs no padding.
 	var entries []directoryName
-	more, err := inspectWindowsNames(batch, 7, func(entry directoryName) bool {
+	more, err := inspectWindowsNames(batch, 7, fileIdExtdDirectoryInformation, func(entry directoryName) bool {
 		entries = append(entries, entry)
 		return true
 	})
@@ -44,14 +44,14 @@ func TestWindowsDirectoryRecords(t *testing.T) {
 		t.Fatalf("decoded records: %t, %+v, %v", more, entries, err)
 	}
 	calls := 0
-	more, err = inspectWindowsNames(batch, 7, func(directoryName) bool { calls++; return false })
+	more, err = inspectWindowsNames(batch, 7, fileIdExtdDirectoryInformation, func(directoryName) bool { calls++; return false })
 	if err != nil || more || calls != 1 {
 		t.Fatalf("callback cancellation: %t, %d, %v", more, calls, err)
 	}
 	misaligned := append([]byte(nil), batch...)
 	binary.LittleEndian.PutUint32(misaligned, uint32(len(dot)-1))
 	for _, bad := range [][]byte{nil, batch[:88], batch[:len(batch)-1], misaligned} {
-		if _, err := inspectWindowsNames(bad, 7, func(directoryName) bool { return true }); !errors.Is(err, ErrDenied) {
+		if _, err := inspectWindowsNames(bad, 7, fileIdExtdDirectoryInformation, func(directoryName) bool { return true }); !errors.Is(err, ErrDenied) {
 			t.Fatalf("malformed record was accepted: %v", err)
 		}
 	}
@@ -83,7 +83,7 @@ func TestWindowsDirectoryEnumeration(t *testing.T) {
 		err = p.listNames(func(entry directoryName) bool {
 			entries = append(entries, entry)
 			return true
-		})
+		}, false)
 		if err != nil {
 			t.Fatalf("guarded listing failed after %d entries: %v", len(entries), err)
 		}
@@ -94,7 +94,7 @@ func TestWindowsDirectoryEnumeration(t *testing.T) {
 
 		p.id.fileID[0] ^= 1
 		called := false
-		err = p.listNames(func(directoryName) bool { called = true; return false })
+		err = p.listNames(func(directoryName) bool { called = true; return false }, false)
 		if called || !errors.Is(err, ErrDenied) || !strings.Contains(err.Error(), "directory identity mismatch") {
 			t.Fatalf("expected identity rejection before the first entry, callback=%t, error=%v", called, err)
 		}
@@ -154,7 +154,7 @@ func TestWindowsDiscoveryCaseAliasesAndSubstitution(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := expansion{discovery: d, origin: origin}
-	exp.pinMatch(p, ticket, file, candidate.id, true, false)
+	exp.pinMatch(p, ticket, file, directoryName{id: candidate.id}, true, false)
 	if err := p.close(); err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestWindowsDiscoveryJunctionAndNestedGrant(t *testing.T) {
 	}
 	// A granted child beneath a different observed ancestor cannot be used.
 	exp := expansion{discovery: d, origin: origin, grants: grants}
-	wrong := directoryObservation{filepath.Dir(inside), got.Candidates[0].id}
+	wrong := directoryObservation{path: filepath.Dir(inside), id: got.Candidates[0].id}
 	if handle, _ := exp.directory(inside, wrong); handle != nil {
 		_ = handle.close()
 		t.Fatal("traversed a different listed ancestor")
@@ -255,7 +255,7 @@ func TestWindowsDiscoveryListRightAndCleanup(t *testing.T) {
 		t.Fatalf("open guarded metadata chain under listing ACL denial: %v", err)
 	}
 	listed := false
-	err = p.listNames(func(directoryName) bool { listed = true; return false })
+	err = p.listNames(func(directoryName) bool { listed = true; return false }, false)
 	if closeErr := p.close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
@@ -279,7 +279,7 @@ func TestWindowsDiscoveryListRightAndCleanup(t *testing.T) {
 		t.Fatalf("open guarded metadata chain after ACL restoration: %v", err)
 	}
 	listed = false
-	err = p.listNames(func(directoryName) bool { listed = true; return true })
+	err = p.listNames(func(directoryName) bool { listed = true; return true }, false)
 	if closeErr := p.close(); closeErr != nil {
 		t.Fatal(closeErr)
 	}
@@ -349,5 +349,41 @@ func TestWindowsProfileSpellingUsesAccountAnchor(t *testing.T) {
 	got, code := resolveIncludeHome(configured, func() (string, error) { return home, nil })
 	if code != "" || got != home {
 		t.Fatalf("resolved anchor %q (%s)", got, code)
+	}
+}
+
+func TestWindowsDirectoryAliasRecords(t *testing.T) {
+	primary := utf16.Encode([]rune("Synthetic Listed Name"))
+	dos := utf16.Encode([]rune("SYNTHE~1"))
+	record := make([]byte, 114+2*len(primary))
+	binary.LittleEndian.PutUint32(record[60:], uint32(2*len(primary)))
+	record[72] = 19
+	record[88] = byte(2 * len(dos))
+	for i, unit := range dos {
+		binary.LittleEndian.PutUint16(record[90+2*i:], unit)
+	}
+	for i, unit := range primary {
+		binary.LittleEndian.PutUint16(record[114+2*i:], unit)
+	}
+	for _, tc := range []struct {
+		length byte
+		state  alternateState
+	}{
+		{byte(2 * len(dos)), alternatePresent},
+		{0, alternateAbsent},
+		{3, alternateUnknown},
+		{26, alternateUnknown},
+	} {
+		record[88] = tc.length
+		var entry directoryName
+		more, err := inspectWindowsNames(record, 7, fileIdExtdBothDirectoryInformation, func(got directoryName) bool {
+			entry = got
+			return true
+		})
+		if err != nil || !more || entry.name != "Synthetic Listed Name" || entry.names.state != tc.state ||
+			entry.id != (identity{7, [16]byte{19}}) ||
+			(tc.state == alternatePresent && entry.names.alternate != "SYNTHE~1") {
+			t.Fatalf("class 63 output for short length %d: %+v, %v", tc.length, entry, err)
+		}
 	}
 }

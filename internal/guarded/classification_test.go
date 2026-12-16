@@ -409,7 +409,7 @@ func TestReferencedResourcesExcludedFromGlobAndLiteralDiscovery(t *testing.T) {
 	target := filepath.Join(ssh, name)
 	writeFixture(t, target, "Host "+withheld+"\n")
 	origin := originFor(req.Path, 1)
-	excluded := make(sensitivePaths)
+	excluded := new(sensitivePaths)
 	excluded.addReference("~/"+filepath.ToSlash(filepath.Join(".ssh", name)), d.home, "", "")
 	grants := map[string]Review{ssh: grantDirectory(t, d.session, ssh)}
 	for _, pattern := range []string{name, "sensitive-*"} {

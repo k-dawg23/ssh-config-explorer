@@ -27,29 +27,7 @@ func (f nativeFile) Read(b []byte) (int, error) {
 	return int(n), err
 }
 
-// Use the filesystem's normalised name to screen a candidate selected
-// through an alternate spelling such as an NTFS short name.
-func (f nativeFile) resourcePath(path string) (string, error) {
-	name := make([]uint16, len(path)+1)
-	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f), &name[0], uint32(len(name)), 0)
-	if err == nil && int(n) >= len(name) && n <= MaxPathDepth*256+4 {
-		name = make([]uint16, n)
-		n, err = windows.GetFinalPathNameByHandle(windows.Handle(f), &name[0], uint32(len(name)), 0)
-	}
-	if err != nil || int(n) >= len(name) {
-		return "", ErrDenied
-	}
-	actual, ok := strings.CutPrefix(windows.UTF16ToString(name[:n]), `\\?\`)
-	if !ok || !ValidPath(actual) {
-		return "", ErrDenied
-	}
-	return filepath.Clean(actual), nil
-}
-
-type identity struct {
-	volume uint64
-	fileID [16]byte
-}
+type identity = windowsIdentity
 
 type snapshot struct {
 	id     identity
@@ -169,6 +147,10 @@ type parent struct {
 	chain    []nativeFile
 	id       identity
 	openName string // Final component, or the verified NT device root for a root-only chain.
+	drive    string
+	device   string
+	route    windowsRoute
+	parts    []string
 }
 
 func (p *parent) close() error {
@@ -182,27 +164,23 @@ func (p *parent) close() error {
 // Windows retains the guarded handle chain to pin the reviewed route.
 func (p *parent) keepIdentityPin() error { return nil }
 
-func (p *parent) hasDirectory(observed directoryObservation) bool {
+func (p *parent) verifyObservedDirectory(observed directoryObservation) error {
 	// openParent retains the native volume root and one handle per component.
 	depth := strings.Count(observed.path[len(filepath.VolumeName(observed.path)):], `\`)
 	if depth >= len(p.chain) {
-		return false
+		return ErrDenied
 	}
 	id, _, err := p.chain[depth].inspect(true)
-	return err == nil && id == observed.id
+	if err != nil || id != observed.id {
+		return ErrDenied
+	}
+	return p.route.dirs[depth].names.corroborate(observed.names)
 }
 
 func openParent(path string) (*parent, error) {
 	drive := filepath.VolumeName(path)
-	if windows.GetDriveType(windows.StringToUTF16Ptr(drive+`\`)) != windows.DRIVE_FIXED {
-		return nil, ErrDenied
-	}
-	target := make([]uint16, 4096)
-	if _, err := windows.QueryDosDevice(windows.StringToUTF16Ptr(drive), &target[0], uint32(len(target))); err != nil {
-		return nil, err
-	}
-	device := windows.UTF16ToString(target)
-	if !localDiskDevice.MatchString(device) {
+	device := fixedWindowsDevice(drive)
+	if device == "" {
 		return nil, ErrDenied
 	}
 	rootName := device + `\`
@@ -210,7 +188,7 @@ func openParent(path string) (*parent, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &parent{chain: []nativeFile{root}, openName: rootName}
+	p := &parent{chain: []nativeFile{root}, openName: rootName, drive: drive, device: device}
 	keep := false
 	defer func() {
 		if !keep {
@@ -231,7 +209,8 @@ func openParent(path string) (*parent, error) {
 	p.id = rootID
 	partPath := strings.TrimPrefix(path[len(drive):], `\`)
 	if partPath != "" {
-		for _, part := range strings.Split(partPath, `\`) {
+		p.parts = strings.Split(partPath, `\`)
+		for _, part := range p.parts {
 			dir, err := ntOpen(p.chain[len(p.chain)-1], part, true, windows.FILE_TRAVERSE)
 			if err != nil {
 				return nil, err
@@ -244,6 +223,10 @@ func openParent(path string) (*parent, error) {
 			p.id = id
 			p.openName = part
 		}
+	}
+	p.route, err = p.readRoute()
+	if err != nil {
+		return nil, err
 	}
 	keep = true
 	return p, nil
@@ -289,12 +272,17 @@ func ntOpen(root nativeFile, name string, dir bool, access uint32) (nativeFile, 
 		// Retained directory handles deny rename/deletion during traversal and use.
 		options |= windows.FILE_DIRECTORY_FILE
 	} else {
-		share |= windows.FILE_SHARE_DELETE
+		// A review pin allows replacement so identity can be invalidated.
+		// During data access, deny DELETE-sharing for documented renames
+		// and short-name setters requiring DELETE access.
+		if access&windows.FILE_READ_DATA == 0 {
+			share |= windows.FILE_SHARE_DELETE
+		}
 		options |= windows.FILE_NON_DIRECTORY_FILE
 	}
 	var handle windows.Handle
 	var status windows.IO_STATUS_BLOCK
-	err = windows.NtCreateFile(&handle, access, &attributes, &status, nil, 0, share,
+	err = createWindowsFile(&handle, access, &attributes, &status, nil, 0, share,
 		windows.FILE_OPEN, options, 0, 0)
 	if err != nil {
 		var native windows.NTStatus
@@ -305,3 +293,5 @@ func ntOpen(root nativeFile, name string, dir bool, access uint32) (nativeFile, 
 	}
 	return nativeFile(handle), nil
 }
+
+var createWindowsFile = windows.NtCreateFile

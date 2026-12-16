@@ -65,10 +65,10 @@ func (d *Discovery) walkSources(root Review, req FileRequest, directories map[st
 	supplied func(config.Source) config.Configuration, classify bool) WalkResult {
 	w := includeWalk{
 		discovery: d, directories: directories, files: files, supplied: supplied, classify: classify,
-		excluded: make(sensitivePaths),
-		result:   WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}},
+		result: WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}},
 	}
 	if classify {
+		w.excluded = new(sensitivePaths)
 		w.workDir, _ = os.Getwd()
 	}
 	if req.Origin != (config.Location{}) || req.Directory != (Review{}) {
@@ -96,7 +96,7 @@ type includeWalk struct {
 	files       map[FileRequest]Review
 	supplied    func(config.Source) config.Configuration
 	classify    bool
-	excluded    sensitivePaths
+	excluded    *sensitivePaths
 	workDir     string
 	stack       []identity
 	stopped     bool
@@ -156,6 +156,8 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 			message = "Include returns to a file already on the active ancestry."
 		case LookupUnverified:
 			message = lookupUnverifiedMessage
+		case AliasUnverified, AliasChanged:
+			message = aliasMessage(status)
 		case BudgetExhausted:
 			message = "The load's processing budget is exhausted."
 		case ResourceExcluded:

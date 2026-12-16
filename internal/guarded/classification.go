@@ -143,7 +143,7 @@ func readCandidate(reader io.Reader, size int, include bool, budget *loadBudget)
 	return content, nil
 }
 
-func (a *approval) readClassified(path string, include bool, excluded sensitivePaths, budget *loadBudget) (content []byte, err error) {
+func (a *approval) readClassified(path string, include bool, excluded *sensitivePaths, budget *loadBudget) (content []byte, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if excluded.blocks(path) {
@@ -164,21 +164,28 @@ func (a *approval) readClassified(path string, include bool, excluded sensitiveP
 	if err != nil {
 		return nil, err
 	}
-	actual, pathErr := pin.resourcePath(path)
+	evidence, aliasErr := a.verifyEvidence(scope, pin, path)
 	before, snapErr := pin.snapshot()
-	if err := errors.Join(pathErr, snapErr, pin.close()); err != nil {
-		return nil, err
+	if err := errors.Join(aliasErr, snapErr); err != nil {
+		return nil, errors.Join(err, pin.close())
 	}
 	if id != a.file || before.id != a.file {
-		return nil, ErrDenied
+		return nil, errors.Join(ErrDenied, pin.close())
 	}
-	if excluded.blocks(actual) {
-		return nil, &AccessError{Status: ResourceExcluded}
+	mappings, err := evidence.screen(excluded)
+	if closeErr := pin.close(); closeErr != nil {
+		return nil, errors.Join(err, closeErr)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if before.size > config.MaxFileBytes {
 		return nil, &AccessError{Status: FileTooLarge}
 	}
 
+	if err := a.revalidateAdmission(scope, path, mappings); err != nil {
+		return nil, err
+	}
 	handle, _, err := scope.openFile(name, true, a.file)
 	if err != nil {
 		return nil, err
@@ -187,12 +194,20 @@ func (a *approval) readClassified(path string, include bool, excluded sensitiveP
 	if err != nil || opened != before {
 		return nil, errors.Join(ErrDenied, err, handle.close())
 	}
+	if _, err := a.verifyEvidence(scope, handle, path); err != nil {
+		return nil, errors.Join(err, handle.close())
+	}
+	if err := mappings.verify(); err != nil {
+		return nil, errors.Join(err, handle.close())
+	}
 	content, err = readCandidate(handle, int(before.size), include, budget)
 	after, snapErr := handle.snapshot()
+	_, aliasErr = a.verifyEvidence(scope, handle, path)
+	mappingErr := mappings.verify()
 	closeErr := handle.close()
-	if snapErr != nil || closeErr != nil || after != before {
+	if snapErr != nil || aliasErr != nil || mappingErr != nil || closeErr != nil || after != before {
 		clear(content)
-		return nil, errors.Join(ErrDenied, snapErr, closeErr)
+		return nil, errors.Join(ErrDenied, snapErr, aliasErr, mappingErr, closeErr)
 	}
 	return content, err
 }

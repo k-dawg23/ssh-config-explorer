@@ -35,14 +35,16 @@ const (
 )
 
 type directoryName struct {
-	name string
-	kind entryKind
-	id   identity
+	name  string
+	kind  entryKind
+	id    identity
+	names windowsNames
 }
 
 type directoryObservation struct {
-	path string
-	id   identity
+	path  string
+	id    identity
+	names windowsNames
 }
 
 // Candidate is a path for individual content review. An observed identity is
@@ -97,7 +99,7 @@ func (d *Discovery) discover(argument string, origin config.Location, grants map
 	return d.discoverWithExclusions(argument, origin, grants, synthetic, nil)
 }
 
-func (d *Discovery) discoverWithExclusions(argument string, origin config.Location, grants map[string]Review, synthetic bool, excluded sensitivePaths) Expansion {
+func (d *Discovery) discoverWithExclusions(argument string, origin config.Location, grants map[string]Review, synthetic bool, excluded *sensitivePaths) Expansion {
 	d.session.mu.Lock()
 	defer d.session.mu.Unlock()
 	exp := expansion{discovery: d, origin: origin, grants: grants, excluded: excluded}
@@ -156,7 +158,7 @@ type expansion struct {
 	discovery  *Discovery
 	origin     config.Location
 	grants     map[string]Review
-	excluded   sensitivePaths
+	excluded   *sensitivePaths
 	result     Expansion
 	wildcard   bool
 	matches    int
@@ -173,8 +175,15 @@ func (e *expansion) access(err error) {
 	var access *AccessError
 	if errors.Is(err, errLookupUnverified) {
 		e.warn("include_"+string(LookupUnverified), lookupUnverifiedMessage)
+	} else if errors.Is(err, errAliasUnverified) || errors.Is(err, errAliasChanged) {
+		status := guardAccessError(err).Status
+		e.warn("include_"+string(status), aliasMessage(status))
 	} else if errors.As(err, &access) {
-		e.warn("include_"+string(access.Status), "Include access is unresolved under the current session grants.")
+		message := "Include access is unresolved under the current session grants."
+		if access.Status == ResourceExcluded {
+			message = "Include is excluded by the SSH resource policy."
+		}
+		e.warn("include_"+string(access.Status), message)
 	} else {
 		e.warn("include_guard_rejected", "Include metadata could not be verified by the native guard.")
 	}
@@ -204,9 +213,11 @@ func (e *expansion) directory(dir string, observed directoryObservation) (*paren
 		e.access(err)
 		return nil, Review{}
 	}
-	if observed.id != (identity{}) && !handle.hasDirectory(observed) {
-		e.access(errors.Join(ErrDenied, handle.close()))
-		return nil, Review{}
+	if observed.id != (identity{}) {
+		if err := handle.verifyObservedDirectory(observed); err != nil {
+			e.access(errors.Join(err, handle.close()))
+			return nil, Review{}
+		}
 	}
 	return handle, ticket
 }
@@ -262,8 +273,8 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 			names = append(names, entry)
 		}
 		return true
-	})
-	if errors.Is(err, errLookupUnverified) {
+	}, e.excluded != nil)
+	if errors.Is(err, errLookupUnverified) || errors.Is(err, errAliasUnverified) || errors.Is(err, errAliasChanged) {
 		e.access(err)
 		return
 	}
@@ -286,11 +297,11 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 			continue
 		}
 		if len(rest) == 0 {
-			e.pinMatch(handle, ticket, target, entry.id, true, false)
+			e.pinMatch(handle, ticket, target, entry, true, false)
 		} else if entry.kind == directoryEntry {
 			// The listing type is a hint. Every later open revalidates native
 			// directory type, mount boundaries and identity against consent.
-			e.expand(target, rest, directoryObservation{target, entry.id})
+			e.expand(target, rest, directoryObservation{target, entry.id, entry.names})
 		} else if entry.kind == unresolvedEntry {
 			e.warn("include_entry_unsupported", "A matching intermediate entry cannot be traversed safely.")
 		}
@@ -341,7 +352,7 @@ func (e *expansion) literal(dir, name string, observed directoryObservation) {
 	}
 	defer e.close(handle)
 	defer e.verifyExpansionDirectory(ticket, dir, len(e.result.Candidates), len(e.result.Directories))
-	e.pinMatch(handle, ticket, target, identity{}, false, discovered)
+	e.pinMatch(handle, ticket, target, directoryName{}, false, discovered)
 }
 
 func (e *expansion) countMatch() bool {
@@ -354,7 +365,7 @@ func (e *expansion) countMatch() bool {
 	return true
 }
 
-func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected identity, listed, suffix bool) {
+func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected directoryName, listed, suffix bool) {
 	if listed && (!e.countMatch() || !e.reserve(FileAttempts)) {
 		return
 	}
@@ -378,22 +389,26 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 		}
 		return
 	}
-	actual, err := pin.resourcePath(target)
-	if err := errors.Join(err, pin.close()); err != nil {
-		e.access(err)
-		return
-	}
-	if e.excluded.blocks(actual) {
-		if !suffix || e.countMatch() {
-			e.exclusion(actual)
-		}
-		return
-	}
-	if expected != (identity{}) && id != expected {
-		e.access(ErrDenied)
+	if expected.id != (identity{}) && id != expected.id {
+		e.access(errors.Join(ErrDenied, pin.close()))
 		return
 	}
 	if suffix && !e.countMatch() {
+		if err := pin.close(); err != nil {
+			e.access(err)
+		}
+		return
+	}
+	evidence, err := dir.resourceEvidence(pin, target)
+	err = errors.Join(err, pin.close())
+	if err == nil {
+		err = evidence.corroborate(expected.names)
+	}
+	if err == nil {
+		_, err = evidence.screen(e.excluded)
+	}
+	if err != nil {
+		e.access(err)
 		return
 	}
 	req := FileRequest{Path: target, Origin: e.origin, Directory: ticket}

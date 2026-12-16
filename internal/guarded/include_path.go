@@ -46,7 +46,9 @@ func interpretInclude(home, argument string) (includePath, string) {
 	if homeRelative {
 		arg = arg[2:]
 	}
-	if strings.ContainsAny(arg, "~$%{}`|&;<>()\\") || strings.ContainsFunc(arg, unicode.IsControl) {
+	if (!homeRelative && strings.HasPrefix(arg, "~")) ||
+		(runtime.GOOS != "windows" && strings.ContainsRune(arg, '~')) ||
+		strings.ContainsAny(arg, "$%{}`|&;<>()\\") || strings.ContainsFunc(arg, unicode.IsControl) {
 		return includePath{}, "unsupported_include"
 	}
 
@@ -86,6 +88,9 @@ func interpretInclude(home, argument string) (includePath, string) {
 			return includePath{}, "unsupported_include"
 		}
 		glob := strings.ContainsAny(part, "*?[]")
+		if strings.ContainsRune(part, '~') && (glob || !couldBeDOSName(part)) {
+			return includePath{}, "unsupported_include"
+		}
 		if glob {
 			// Diagnose unsupported glob syntax before checking native path characters.
 			compiled, ok := simpleGlob(part)

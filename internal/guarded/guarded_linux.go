@@ -31,7 +31,30 @@ func (f nativeFile) Read(b []byte) (int, error) {
 }
 
 // The Linux guard permits neither path aliases through links nor hard links.
-func (f nativeFile) resourcePath(path string) (string, error) { return path, nil }
+type candidateEvidence string
+
+type resourceMappings struct{}
+
+func (resourceMappings) verify() error { return nil }
+
+func (*approval) revalidateAdmission(*parent, string, resourceMappings) error { return nil }
+
+func (p *parent) resourceEvidence(_ nativeFile, path string) (candidateEvidence, error) {
+	return candidateEvidence(path), nil
+}
+
+func (candidateEvidence) verify(candidateEvidence) error { return nil }
+
+func (candidateEvidence) corroborate(windowsNames) error { return nil }
+
+func (p *parent) verifyScope(*parent) error { return nil }
+
+func (e candidateEvidence) screen(excluded *sensitivePaths) (resourceMappings, error) {
+	if excluded.blocks(string(e)) {
+		return resourceMappings{}, &AccessError{Status: ResourceExcluded}
+	}
+	return resourceMappings{}, nil
+}
 
 type identity struct {
 	device uint64
@@ -108,8 +131,11 @@ func (p *parent) close() error {
 }
 
 // Linux listings carry no directory observation identity.
-func (p *parent) hasDirectory(observed directoryObservation) bool {
-	return p.id == observed.id
+func (p *parent) verifyObservedDirectory(observed directoryObservation) error {
+	if p.id != observed.id {
+		return ErrDenied
+	}
+	return nil
 }
 
 func openParent(path string) (_ *parent, err error) {
@@ -294,7 +320,7 @@ func openLinuxReader(file nativeFile) (nativeFile, error) {
 
 // listNames enumerates native directory records through the verified handle.
 // Only a fixed-size kernel batch and one parsed name at a time cross this boundary.
-func (p *parent) listNames(inspect func(directoryName) bool) (err error) {
+func (p *parent) listNames(inspect func(directoryName) bool, _ bool) (err error) {
 	if err := p.revalidateLookup(); err != nil {
 		return err
 	}

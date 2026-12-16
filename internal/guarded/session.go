@@ -25,6 +25,8 @@ const (
 	RootRequired              Status = "root_required"
 	GuardRejected             Status = "guard_rejected"
 	LookupUnverified          Status = "linux_lookup_unverified"
+	AliasUnverified           Status = "windows_alias_unverified"
+	AliasChanged              Status = "windows_alias_changed"
 	BudgetExhausted           Status = "budget_exhausted"
 	ClassificationUnavailable Status = "classification_unavailable"
 	ResourceExcluded          Status = "resource_excluded"
@@ -124,7 +126,11 @@ func (s *Session) ReviewDirectory(path string) (Review, error) {
 		if r.dir == nil || !samePath(r.req.Path, path) {
 			continue
 		}
-		if err == nil && dir.id == r.dir.id {
+		if err == nil && dir.id != r.dir.id && r.req.Path != path {
+			// A differently cased spelling may select a distinct object.
+			continue
+		}
+		if err == nil && dir.id == r.dir.id && dir.verifyScope(r.dir) == nil {
 			if err := dir.close(); err != nil {
 				return Review{}, guardAccessError(err)
 			}
@@ -180,7 +186,10 @@ func (s *Session) reviewFile(req FileRequest, observed identity) (Review, error)
 		if r.file == nil || !samePath(r.req.Path, req.Path) {
 			continue
 		}
-		if file == nil || file.parent != r.file.parent || file.file != r.file.file {
+		if file != nil && file.file != r.file.file && r.req.Path != req.Path {
+			continue
+		}
+		if file == nil || file.parent != r.file.parent || file.file != r.file.file || file.evidence.verify(r.file.evidence) != nil {
 			if r == s.root {
 				err = errors.Join(err, ErrDenied)
 			}
@@ -348,6 +357,9 @@ func (s *Session) verifiedDirectory(r *review, path string) (*parent, error) {
 	if dir.id != r.dir.id {
 		return nil, s.guardFailure(r, errors.Join(ErrDenied, dir.close()))
 	}
+	if err := dir.verifyScope(r.dir); err != nil {
+		return nil, s.guardFailure(r, errors.Join(err, dir.close()))
+	}
 	return dir, nil
 }
 
@@ -437,8 +449,16 @@ func (s *Session) guardFailure(r *review, cause error) error {
 
 func guardAccessError(cause error) *AccessError {
 	status := GuardRejected
-	if errors.Is(cause, errLookupUnverified) {
+	var access *AccessError
+	switch {
+	case errors.Is(cause, errLookupUnverified):
 		status = LookupUnverified
+	case errors.Is(cause, errAliasChanged):
+		status = AliasChanged
+	case errors.Is(cause, errAliasUnverified):
+		status = AliasUnverified
+	case errors.As(cause, &access) && access.Status == ResourceExcluded:
+		status = ResourceExcluded
 	}
 	return &AccessError{Status: status, cause: cause}
 }

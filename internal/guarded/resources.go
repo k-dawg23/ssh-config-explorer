@@ -2,9 +2,7 @@ package guarded
 
 import (
 	"path/filepath"
-	"runtime"
 	"strings"
-	"unicode"
 
 	"github.com/k-dawg23/ssh-config-explorer/internal/config"
 )
@@ -29,44 +27,34 @@ func allowedName(path string) bool {
 	return true
 }
 
-type sensitivePaths map[string]struct{}
-
-func resourcePathKey(path string) string {
-	path = filepath.Clean(path)
-	if runtime.GOOS == "windows" {
-		// Use the same Unicode equivalence classes as strings.EqualFold.
-		path = strings.Map(func(r rune) rune {
-			minimum := r
-			for next := unicode.SimpleFold(r); next != r; next = unicode.SimpleFold(next) {
-				minimum = min(minimum, next)
-			}
-			return minimum
-		}, path)
-	}
-	return path
+type sensitivePaths struct {
+	paths map[string]struct{}
+	// Windows exclusions proved against native metadata survive other
+	// spellings and repeated occurrences in this walk.
+	objects map[identity]struct{}
 }
 
-func (s sensitivePaths) blocks(path string) bool {
+func (s *sensitivePaths) blocks(path string) bool {
 	if !allowedName(path) {
 		return true
 	}
-	if len(s) == 0 {
+	if s == nil {
 		return false
 	}
-	_, blocked := s[resourcePathKey(path)]
+	_, blocked := s.paths[filepath.Clean(path)]
 	return blocked
 }
 
 // Record paths from an admitted source before walking any of its Includes.
 // All branches contribute exclusions. No resource path is probed or opened.
-func (s sensitivePaths) collect(content []byte, source config.Source, home, workDir string) {
+func (s *sensitivePaths) collect(content []byte, source config.Source, home, workDir string) {
 	from := filepath.Dir(string(source.ID))
 	config.VisitResourceReferences(content, func(argument string) {
 		s.addReference(argument, home, workDir, from)
 	})
 }
 
-func (s sensitivePaths) addReference(arg, home, workDir, from string) {
+func (s *sensitivePaths) addReference(arg, home, workDir, from string) {
 	if arg == "" || strings.EqualFold(arg, "none") || strings.ContainsAny(arg, "$%") {
 		return
 	}
@@ -93,9 +81,22 @@ func (s sensitivePaths) addReference(arg, home, workDir, from string) {
 	}
 }
 
-func (s sensitivePaths) add(path string) {
+func (s *sensitivePaths) add(path string) {
 	path = filepath.Clean(path)
 	if ValidPath(path) {
-		s[resourcePathKey(path)] = struct{}{}
+		if s.paths == nil {
+			s.paths = make(map[string]struct{})
+		}
+		s.paths[path] = struct{}{}
 	}
+}
+
+func (s *sensitivePaths) rememberObject(id identity) {
+	if s == nil {
+		return
+	}
+	if s.objects == nil {
+		s.objects = make(map[identity]struct{})
+	}
+	s.objects[id] = struct{}{}
 }
