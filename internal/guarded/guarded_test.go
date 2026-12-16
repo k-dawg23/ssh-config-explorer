@@ -2,6 +2,7 @@ package guarded
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -161,4 +162,40 @@ func TestSymlinks(t *testing.T) {
 			}
 		})
 	}
+}
+
+// readPrefix reads at most limit bytes after revalidating the approved path,
+// parent and file on native handles. Foundation tests use it to isolate native guard behaviour.
+func (a *approval) readPrefix(path string, limit int) ([]byte, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if limit < 1 || limit > MaxPrefix {
+		return nil, ErrDenied
+	}
+	scope, err := a.verifiedParent(path)
+	if err != nil {
+		return nil, err
+	}
+	defer scope.close()
+	handle, _, err := scope.openFile(filepath.Base(path), true, a.file)
+	if err != nil {
+		return nil, err
+	}
+	defer handle.close()
+	before, err := handle.snapshot()
+	if err != nil || before.id != a.file {
+		return nil, ErrDenied
+	}
+	prefix := make([]byte, limit)
+	n, err := io.ReadFull(handle, prefix)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		clear(prefix)
+		return nil, err
+	}
+	after, err := handle.snapshot()
+	if err != nil || after != before {
+		clear(prefix)
+		return nil, ErrDenied
+	}
+	return prefix[:n:n], nil
 }

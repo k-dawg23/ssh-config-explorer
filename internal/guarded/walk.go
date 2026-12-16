@@ -1,6 +1,11 @@
 package guarded
 
-import "github.com/k-dawg23/ssh-config-explorer/internal/config"
+import (
+	"os"
+	"slices"
+
+	"github.com/k-dawg23/ssh-config-explorer/internal/config"
+)
 
 // Occurrence identifies one visit, including revisits to the same native file.
 // Parent is -1 for the root. InheritedScope indexes the walk's structural scopes.
@@ -42,29 +47,57 @@ type WalkResult struct {
 // Walk is the production entry point. It verifies the root but cannot admit
 // a source until classification is implemented.
 func (d *Discovery) Walk(root Review, req FileRequest, directories map[string]Review, files map[FileRequest]Review) WalkResult {
-	return d.walk(root, req, directories, files, nil)
+	return d.walkSources(root, req, directories, files, nil, false)
 }
 
 func (d *Discovery) walk(root Review, req FileRequest, directories map[string]Review, files map[FileRequest]Review,
 	supplied func(config.Source) config.Configuration) WalkResult {
+	return d.walkSources(root, req, directories, files, supplied, false)
+}
+
+// walkClassified exercises the real admission path on approved synthetic
+// files. Production Walk still stops before any data access.
+func (d *Discovery) walkClassified(root Review, req FileRequest, directories map[string]Review, files map[FileRequest]Review) WalkResult {
+	return d.walkSources(root, req, directories, files, nil, true)
+}
+
+func (d *Discovery) walkSources(root Review, req FileRequest, directories map[string]Review, files map[FileRequest]Review,
+	supplied func(config.Source) config.Configuration, classify bool) WalkResult {
 	w := includeWalk{
-		discovery: d, directories: directories, files: files, supplied: supplied,
-		result: WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}},
+		discovery: d, directories: directories, files: files, supplied: supplied, classify: classify,
+		excluded: make(sensitivePaths),
+		result:   WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}},
+	}
+	if classify {
+		w.workDir, _ = os.Getwd()
 	}
 	if req.Origin != (config.Location{}) || req.Directory != (Review{}) {
 		w.diagnostic(-1, config.Location{Source: config.SourceID(req.Path), Line: 1},
 			string(InvalidRequest), "The walk requires the explicitly selected root.")
 		return w.result
 	}
+	d.session.mu.Lock()
+	allowed := d.budget.reserve(FileAttempts, d.accounting)
+	d.session.mu.Unlock()
+	if !allowed {
+		w.diagnostic(-1, config.Location{Source: config.SourceID(req.Path), Line: 1},
+			string(BudgetExhausted), "The load's file processing budget is exhausted.")
+		return w.result
+	}
 	w.visit(root, Candidate{Request: req}, -1, 0, nil)
 	return w.result
 }
+
+const includeCycle Status = "include_cycle"
 
 type includeWalk struct {
 	discovery   *Discovery
 	directories map[string]Review
 	files       map[FileRequest]Review
 	supplied    func(config.Source) config.Configuration
+	classify    bool
+	excluded    sensitivePaths
+	workDir     string
 	stack       []identity
 	stopped     bool
 	result      WalkResult
@@ -87,14 +120,25 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 	}
 	source := config.Source{ID: config.SourceID(req.Path), IncludeChain: chain}
 	var id identity
+	var content []byte
 	if ticket == (Review{}) && parent != -1 {
 		w.diagnostic(parent, origin, "include_file_consent", "Include requires an individual file decision.")
 		return
 	}
-	err := w.discovery.session.withApprovedFile(ticket, req, w.discovery.accounting, func(file *approval, _ string) error {
+	err := w.discovery.session.withFileDecision(ticket, req, nil, true, func(file *approval, path string) error {
 		id = file.file
 		if candidate.id != (identity{}) && candidate.id != id {
 			return &AccessError{Status: Invalidated}
+		}
+		for _, ancestor := range w.stack {
+			if ancestor == id {
+				return &AccessError{Status: includeCycle}
+			}
+		}
+		if w.classify {
+			var err error
+			content, err = file.readClassified(path, parent != -1, w.excluded, &w.discovery.budget)
+			return err
 		}
 		if w.supplied == nil {
 			return &AccessError{Status: ClassificationUnavailable}
@@ -106,27 +150,41 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 		if access, ok := err.(*AccessError); ok {
 			status = access.Status
 		}
-		w.diagnostic(parent, origin, string(status), "Configuration source is unresolved under the current file decision.")
+		message := "Configuration source is unresolved under the current file decision."
+		switch status {
+		case includeCycle:
+			message = "Include returns to a file already on the active ancestry."
+		case BudgetExhausted:
+			message = "The load's processing budget is exhausted."
+		case ResourceExcluded:
+			message = "The path is excluded by the SSH resource policy."
+		case ProhibitedContent:
+			message = "Configuration source contains prohibited content."
+		case AmbiguousContent:
+			message = "Configuration source could not be identified as configuration text."
+		case FileTooLarge:
+			message = "Configuration source exceeds the 1 MiB limit."
+		}
+		w.diagnostic(parent, origin, string(status), message)
 		w.stopped = status == BudgetExhausted
 		return
 	}
-	for _, ancestor := range w.stack {
-		if ancestor == id {
-			w.diagnostic(parent, origin, "include_cycle", "Include returns to a file already on the active ancestry.")
-			return
-		}
-	}
-	parsed := w.supplied(source)
 	occurrence := len(w.result.Occurrences)
 	w.result.Occurrences = append(w.result.Occurrences, Occurrence{source, parent, inherited})
-	w.result.Incomplete = w.result.Incomplete || parsed.Incomplete
-	w.result.Uncertain = w.result.Uncertain || parsed.Uncertain || parsed.Incomplete
-	for _, diag := range parsed.Diagnostics {
-		w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})
-	}
-
 	w.stack = append(w.stack, id)
 	defer func() { w.stack = w.stack[:len(w.stack)-1] }()
+	if w.classify {
+		defer clear(content)
+		w.excluded.collect(content, source, w.discovery.home, w.workDir)
+		w.visitAdmitted(content, source, occurrence, inherited)
+		return
+	}
+
+	parsed := w.supplied(source)
+	diagnostics := parsed.Diagnostics
+	slices.SortStableFunc(diagnostics, func(a, b config.Diagnostic) int {
+		return a.Location.Line - b.Location.Line
+	})
 	scopes := []int{inherited}
 	for _, directive := range parsed.Directives {
 		if w.stopped {
@@ -137,15 +195,68 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 			w.stopped = true
 			return
 		}
+		for len(diagnostics) > 0 && diagnostics[0].Location.Line <= directive.Record.Location.Line {
+			w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diagnostics[0], occurrence})
+			diagnostics = diagnostics[1:]
+		}
 		if directive.Scope >= len(scopes) {
 			scopes = append(scopes, len(w.result.Scopes))
 			w.result.Scopes = append(w.result.Scopes, parsed.Scopes[directive.Scope])
 		}
 		directive.Scope = scopes[directive.Scope]
-		w.result.Directives = append(w.result.Directives, WalkDirective{directive, occurrence})
-		if directive.Include {
-			w.include(occurrence, source, directive)
+		w.publishDirective(directive, source, occurrence)
+	}
+	if w.stopped {
+		return
+	}
+	w.result.Incomplete = w.result.Incomplete || parsed.Incomplete
+	w.result.Uncertain = w.result.Uncertain || parsed.Uncertain || parsed.Incomplete
+	for _, diag := range diagnostics {
+		if diag.Code == "record_limit" {
+			w.diagnostic(occurrence, diag.Location, "directive_limit", "The load's directive record limit is exhausted.")
+			w.stopped = true
+			break
 		}
+		w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})
+	}
+}
+
+func (w *includeWalk) visitAdmitted(content []byte, source config.Source, occurrence, scope int) {
+	config.Visit(source, content, func() bool {
+		return len(w.result.Directives) < config.MaxRecords
+	}, func(directive *config.Directive, declared *config.Scope, diagnostics []config.Diagnostic, incomplete bool) bool {
+		if incomplete {
+			w.result.Incomplete = true
+			w.result.Uncertain = true
+		}
+		for _, diag := range diagnostics {
+			if diag.Code == "record_limit" {
+				w.diagnostic(occurrence, diag.Location, "directive_limit", "The load's directive record limit is exhausted.")
+				w.stopped = true
+				return false
+			}
+			w.result.Uncertain = true
+			w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})
+		}
+		if declared != nil {
+			scope = len(w.result.Scopes)
+			w.result.Scopes = append(w.result.Scopes, *declared)
+		}
+		if directive != nil {
+			directive.Scope = scope
+			w.publishDirective(*directive, source, occurrence)
+		}
+		return !w.stopped
+	})
+}
+
+func (w *includeWalk) publishDirective(directive config.Directive, source config.Source, occurrence int) {
+	if directive.Record.Malformed || w.result.Scopes[directive.Scope].Kind == config.MatchScope {
+		w.result.Uncertain = true
+	}
+	w.result.Directives = append(w.result.Directives, WalkDirective{directive, occurrence})
+	if directive.Include {
+		w.include(occurrence, source, directive)
 	}
 }
 
@@ -161,7 +272,7 @@ func (w *includeWalk) include(occurrence int, source config.Source, directive co
 	}
 	chain := append(append([]config.Location(nil), source.IncludeChain...), origin)
 	for _, argument := range directive.Record.Arguments {
-		expansion := w.discovery.discover(argument, origin, w.directories, w.supplied != nil)
+		expansion := w.discovery.discoverWithExclusions(argument, origin, w.directories, w.supplied != nil, w.excluded)
 		w.result.Includes = append(w.result.Includes, IncludeExpansion{occurrence, origin, argument, expansion})
 		for _, diag := range expansion.Diagnostics {
 			w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})

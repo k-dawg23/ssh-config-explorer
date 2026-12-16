@@ -27,6 +27,25 @@ func (f nativeFile) Read(b []byte) (int, error) {
 	return int(n), err
 }
 
+// Use the filesystem's normalised name to screen a candidate selected
+// through an alternate spelling such as an NTFS short name.
+func (f nativeFile) resourcePath(path string) (string, error) {
+	name := make([]uint16, len(path)+1)
+	n, err := windows.GetFinalPathNameByHandle(windows.Handle(f), &name[0], uint32(len(name)), 0)
+	if err == nil && int(n) >= len(name) && n <= MaxPathDepth*256+4 {
+		name = make([]uint16, n)
+		n, err = windows.GetFinalPathNameByHandle(windows.Handle(f), &name[0], uint32(len(name)), 0)
+	}
+	if err != nil || int(n) >= len(name) {
+		return "", ErrDenied
+	}
+	actual, ok := strings.CutPrefix(windows.UTF16ToString(name[:n]), `\\?\`)
+	if !ok || !ValidPath(actual) {
+		return "", ErrDenied
+	}
+	return filepath.Clean(actual), nil
+}
+
 type identity struct {
 	volume uint64
 	fileID [16]byte

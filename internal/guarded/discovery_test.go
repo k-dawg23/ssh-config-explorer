@@ -117,7 +117,7 @@ func TestIncludePathInterpretation(t *testing.T) {
 	if got := d.Discover(absolute, origin, nil); got.Incomplete || len(got.Candidates) != 1 {
 		t.Fatalf("exact path-depth limit: %+v", got)
 	}
-	if a.counts != [4]int{} {
+	if a.counts != [4]int{5, 0, 0, 0} {
 		t.Fatalf("unconsented paths consumed metadata budget: %+v", a)
 	}
 	d.home = ""
@@ -235,7 +235,7 @@ func TestGuardedIncludeDiscovery(t *testing.T) {
 	want := []string{filepath.Join(conf, "A.conf"), filepath.Join(conf, lowercase), filepath.Join(conf, "b.conf")}
 	slices.Sort(want)
 	if got.Incomplete || !reflect.DeepEqual(candidatePaths(got), want) ||
-		a.counts != [4]int{0, 0, 1, 5} {
+		a.counts != [4]int{3, 0, 1, 5} {
 		t.Fatalf("ordering/accounting: %+v, %+v", got, a)
 	}
 	candidate := got.Candidates[0]

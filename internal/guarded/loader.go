@@ -30,6 +30,11 @@ func (s *Session) Load(ticket Review, req FileRequest, accounting Accounting) er
 // withApprovedFile serialises permission checks and native work against
 // revocation and session changes. The file is borrowed for this call only.
 func (s *Session) withApprovedFile(ticket Review, req FileRequest, accounting Accounting, use func(*approval, string) error) error {
+	return s.withFileDecision(ticket, req, accounting, false, use)
+}
+
+// prepaid is used by traversal after discovery has counted an Include candidate.
+func (s *Session) withFileDecision(ticket Review, req FileRequest, accounting Accounting, prepaid bool, use func(*approval, string) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r, err := s.lookup(ticket)
@@ -49,7 +54,7 @@ func (s *Session) withApprovedFile(ticket Review, req FileRequest, accounting Ac
 	if r.status != FileApproved && r.status != BatchApproved {
 		return &AccessError{Status: r.status}
 	}
-	if accounting == nil || !accounting.Reserve(FileAttempts, 1) {
+	if !prepaid && (accounting == nil || !accounting.Reserve(FileAttempts, 1)) {
 		return &AccessError{Status: BudgetExhausted}
 	}
 	if r != s.root {

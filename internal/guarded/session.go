@@ -26,6 +26,10 @@ const (
 	GuardRejected             Status = "guard_rejected"
 	BudgetExhausted           Status = "budget_exhausted"
 	ClassificationUnavailable Status = "classification_unavailable"
+	ResourceExcluded          Status = "resource_excluded"
+	ProhibitedContent         Status = "prohibited_content"
+	AmbiguousContent          Status = "ambiguous_content"
+	FileTooLarge              Status = "file_too_large"
 )
 
 // AccessError reports a stable status without including a pathname or file data.

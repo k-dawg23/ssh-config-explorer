@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"runtime"
 	"strings"
 	"unicode"
@@ -60,61 +61,94 @@ type Result struct {
 // Lex processes a single supplied file. Limits include source bytes and all
 // non-comment records. Incomplete results retain only preceding complete lines.
 func Lex(source Source, content []byte) Result {
-	result := Result{Source: Source{ID: source.ID}}
-	add := func(code string, line int, message string) {
-		result.Diagnostics = append(result.Diagnostics, Diagnostic{code, Error, Location{source.ID, line}, message})
+	scan := newSourceScanner(source, content)
+	result := Result{Source: scan.source}
+	for {
+		record, diagnostic := scan.next(len(result.Records) < MaxRecords)
+		if diagnostic != nil {
+			result.Diagnostics = append(result.Diagnostics, *diagnostic)
+		}
+		if record != nil {
+			result.Records = append(result.Records, *record)
+		}
+		if record == nil && diagnostic == nil {
+			result.Incomplete = scan.incomplete
+			return result
+		}
 	}
+}
+
+type sourceScanner struct {
+	source     Source
+	remaining  []byte
+	line       int
+	order      int
+	incomplete bool
+	initial    *Diagnostic
+}
+
+func newSourceScanner(source Source, content []byte) sourceScanner {
+	scan := sourceScanner{source: Source{ID: source.ID}, remaining: content}
 	if len(source.IncludeChain) > MaxIncludeDepth {
-		add("provenance_limit", 1, "Include provenance exceeds the 16 edge limit.")
-		result.Incomplete = true
-		return result
+		_, scan.initial = scan.stop("provenance_limit", 1, "Include provenance exceeds the 16 edge limit.")
+		return scan
 	}
-	result.Source.IncludeChain = append([]Location(nil), source.IncludeChain...)
+	scan.source.IncludeChain = append([]Location(nil), source.IncludeChain...)
 	if len(content) > MaxFileBytes {
-		add("file_too_large", 1, "Source exceeds the 1 MiB limit.")
-		result.Incomplete = true
-		return result
+		_, scan.initial = scan.stop("file_too_large", 1, "Source exceeds the 1 MiB limit.")
 	}
-	lineNo := 1
-	for start := 0; start < len(content); lineNo++ {
-		end := start
-		for end < len(content) && content[end] != '\n' {
-			end++
-		}
-		line := content[start:end]
-		if end < len(content) && len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
+	return scan
+}
+
+func (s *sourceScanner) stop(code string, line int, message string) (*Record, *Diagnostic) {
+	s.remaining = nil
+	s.incomplete = true
+	return nil, &Diagnostic{code, Error, Location{s.source.ID, line}, message}
+}
+
+// next inspects blank and comment lines without using directive capacity.
+// A directive is only materialised when the load has capacity to visit it.
+func (s *sourceScanner) next(available bool) (*Record, *Diagnostic) {
+	if s.initial != nil {
+		diagnostic := s.initial
+		s.initial = nil
+		return nil, diagnostic
+	}
+	for len(s.remaining) > 0 {
+		line, remaining := takeLine(s.remaining)
+		s.remaining = remaining
+		s.line++
+		loc := Location{s.source.ID, s.line}
 		if len(line) > MaxLineBytes {
-			add("line_too_large", lineNo, "Physical line exceeds the 64 KiB limit.")
-			result.Incomplete = true
-			break
+			return s.stop("line_too_large", s.line, "Physical line exceeds the 64 KiB limit.")
 		}
-		trimmed := strings.TrimLeft(string(line), " \t")
-		if trimmed == "" || trimmed[0] == '#' {
+		trimmed := bytes.TrimLeft(line, " \t")
+		if len(trimmed) == 0 || trimmed[0] == '#' {
 			if code, message := validateLine(line); code != "" {
-				add(code, lineNo, message)
+				return nil, &Diagnostic{code, Error, loc, message}
 			}
-		} else {
-			if len(result.Records) == MaxRecords {
-				add("record_limit", lineNo, "Source exceeds the directive record limit.")
-				result.Incomplete = true
-				break
-			}
-			rec := Record{Location: Location{source.ID, lineNo}, Order: len(result.Records), Raw: string(line)}
-			code, message := lexLine(&rec, line)
-			if code != "" {
-				rec.Malformed = true
-				add(code, lineNo, message)
-			}
-			result.Records = append(result.Records, rec)
+			continue
 		}
-		if end == len(content) {
-			break
+		if !available {
+			return s.stop("record_limit", s.line, "Source exceeds the directive record limit.")
 		}
-		start = end + 1
+		record := &Record{Location: loc, Order: s.order, Raw: string(line)}
+		s.order++
+		if code, message := lexLine(record, line); code != "" {
+			record.Malformed = true
+			return record, &Diagnostic{code, Error, loc, message}
+		}
+		return record, nil
 	}
-	return result
+	return nil, nil
+}
+
+func takeLine(content []byte) (line, remaining []byte) {
+	line, remaining, terminated := bytes.Cut(content, []byte{'\n'})
+	if terminated && len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	return line, remaining
 }
 
 func validateLine(line []byte) (string, string) {
@@ -168,6 +202,7 @@ func lexLine(rec *Record, line []byte) (string, string) {
 			return "invalid_syntax", "Multiple keyword separators are unsupported."
 		}
 	}
+	nativePaths := runtime.GOOS == "windows" && nativePathDirective(rec.NormalizedKeyword)
 	for i < len(s) && s[i] != '#' {
 		var b strings.Builder
 		var quote byte
@@ -178,7 +213,7 @@ func lexLine(rec *Record, line []byte) (string, string) {
 				break
 			}
 			started = true
-			if c == '\\' && !(runtime.GOOS == "windows" && rec.NormalizedKeyword == "include") {
+			if c == '\\' && !nativePaths {
 				i++
 				if i == len(s) {
 					return "unsupported_escape", "Trailing escape or continuation is unsupported."

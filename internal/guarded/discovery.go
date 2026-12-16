@@ -74,9 +74,7 @@ type Discovery struct {
 	home       string
 	homeIssue  string
 	accounting Accounting
-	entries    int
-	dirs       int
-	exhausted  bool
+	budget     loadBudget
 }
 
 func (s *Session) NewDiscovery(accounting Accounting) *Discovery {
@@ -96,10 +94,14 @@ func (d *Discovery) Discover(argument string, origin config.Location, grants map
 // The synthetic traversal and native tests can exercise the Windows matcher
 // while reference-dependent wildcard results remain unavailable to callers.
 func (d *Discovery) discover(argument string, origin config.Location, grants map[string]Review, synthetic bool) Expansion {
+	return d.discoverWithExclusions(argument, origin, grants, synthetic, nil)
+}
+
+func (d *Discovery) discoverWithExclusions(argument string, origin config.Location, grants map[string]Review, synthetic bool, excluded sensitivePaths) Expansion {
 	d.session.mu.Lock()
 	defer d.session.mu.Unlock()
-	exp := expansion{discovery: d, origin: origin, grants: grants}
-	if d.exhausted {
+	exp := expansion{discovery: d, origin: origin, grants: grants, excluded: excluded}
+	if d.budget.exhausted {
 		exp.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
 		exp.result.stopped = true
 		return exp.result
@@ -119,7 +121,10 @@ func (d *Discovery) discover(argument string, origin config.Location, grants map
 	}
 	last := target.parts[len(target.parts)-1]
 	if !last.glob && !allowedName(last.name) {
-		exp.warn("include_guard_rejected", "The Include name is blocked by the native access policy.")
+		if exp.reserve(FileAttempts) {
+			exp.exclusion(last.name)
+		}
+		exp.result.stopped = d.budget.exhausted
 		return exp.result
 	}
 	if err := d.session.verifyRoot(); err != nil {
@@ -133,10 +138,10 @@ func (d *Discovery) discover(argument string, origin config.Location, grants map
 		}
 	}
 	exp.expand(target.base, target.parts, directoryObservation{})
-	if d.exhausted || exp.matchLimit {
+	if d.budget.exhausted || exp.matchLimit {
 		exp.result.Candidates = nil
 	}
-	exp.result.stopped = d.exhausted
+	exp.result.stopped = d.budget.exhausted
 	slices.SortFunc(exp.result.Candidates, func(a, b Candidate) int {
 		return strings.Compare(a.Request.Path, b.Request.Path)
 	})
@@ -151,6 +156,7 @@ type expansion struct {
 	discovery  *Discovery
 	origin     config.Location
 	grants     map[string]Review
+	excluded   sensitivePaths
 	result     Expansion
 	wildcard   bool
 	matches    int
@@ -188,7 +194,7 @@ func (e *expansion) directory(dir string, observed directoryObservation) (*paren
 		e.access(err)
 		return nil, Review{}
 	}
-	if !e.reserve(DiscoveryDirectories, &e.discovery.dirs, MaxDiscoveryDirectories) {
+	if !e.reserve(DiscoveryDirectories) {
 		return nil, Review{}
 	}
 	handle, err := e.discovery.session.verifiedDirectory(r, dir)
@@ -203,19 +209,21 @@ func (e *expansion) directory(dir string, observed directoryObservation) (*paren
 	return handle, ticket
 }
 
-func (e *expansion) reserve(resource Resource, used *int, max int) bool {
+func (e *expansion) reserve(resource Resource) bool {
 	d := e.discovery
-	if *used >= max || d.accounting == nil || !d.accounting.Reserve(resource, 1) {
-		d.exhausted = true
-		e.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
-		return false
+	if d.budget.reserve(resource, d.accounting) {
+		return true
 	}
-	*used += 1
-	return true
+	if resource == FileAttempts {
+		e.warn("include_budget_exhausted", "The load's file processing budget is exhausted.")
+	} else {
+		e.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
+	}
+	return false
 }
 
 func (e *expansion) expand(dir string, parts []includeComponent, observed directoryObservation) {
-	if e.discovery.exhausted || e.matchLimit {
+	if e.discovery.budget.exhausted || e.matchLimit {
 		return
 	}
 	part := parts[0]
@@ -237,7 +245,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 	defer e.verifyExpansionDirectory(ticket, dir, len(e.result.Candidates), len(e.result.Directories))
 	var names []directoryName
 	err := handle.listNames(func(entry directoryName) bool {
-		if !e.reserve(DiscoveryEntries, &e.discovery.entries, MaxDiscoveryEntries) {
+		if !e.reserve(DiscoveryEntries) {
 			return false
 		}
 		name := entry.name
@@ -257,7 +265,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		e.warn("include_enumeration_incomplete", "Guarded directory enumeration did not complete.")
 		return
 	}
-	if e.discovery.exhausted {
+	if e.discovery.budget.exhausted {
 		return
 	}
 	slices.SortFunc(names, func(a, b directoryName) int { return strings.Compare(a.name, b.name) })
@@ -266,7 +274,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		target := filepath.Join(dir, name)
 		if !utf8.ValidString(name) || !ValidPath(target) {
 			e.warn("include_entry_unsupported", "A matching directory entry has an unsupported path.")
-			if len(rest) == 0 && !e.countMatch() {
+			if len(rest) == 0 && (!e.countMatch() || !e.reserve(FileAttempts)) {
 				return
 			}
 			continue
@@ -280,7 +288,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		} else if entry.kind == unresolvedEntry {
 			e.warn("include_entry_unsupported", "A matching intermediate entry cannot be traversed safely.")
 		}
-		if e.discovery.exhausted || e.matchLimit {
+		if e.discovery.budget.exhausted || e.matchLimit {
 			return
 		}
 	}
@@ -289,7 +297,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 // Verify that the enumerated handle still belongs to the consented pathname
 // before releasing results. Candidate review checks the identities again.
 func (e *expansion) verifyExpansionDirectory(ticket Review, path string, candidates, directories int) {
-	if e.discovery.exhausted || e.matchLimit {
+	if e.discovery.budget.exhausted || e.matchLimit {
 		return
 	}
 	if _, err := e.discovery.session.checkDirectory(ticket, path); err != nil {
@@ -308,6 +316,15 @@ func (e *expansion) close(dir *parent) {
 func (e *expansion) literal(dir, name string, observed directoryObservation) {
 	target := filepath.Join(dir, name)
 	discovered := observed.path != ""
+	if !e.reserve(FileAttempts) {
+		return
+	}
+	if e.excluded.blocks(target) {
+		if !discovered || e.countMatch() {
+			e.exclusion(target)
+		}
+		return
+	}
 	if _, granted := e.grants[dir]; !discovered && !granted {
 		e.result.Candidates = append(e.result.Candidates, Candidate{Request: FileRequest{Path: target, Origin: e.origin}})
 		return
@@ -332,11 +349,11 @@ func (e *expansion) countMatch() bool {
 }
 
 func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected identity, listed, suffix bool) {
-	if listed && !e.countMatch() {
+	if listed && (!e.countMatch() || !e.reserve(FileAttempts)) {
 		return
 	}
-	if !allowedName(target) {
-		e.access(ErrDenied)
+	if e.excluded.blocks(target) {
+		e.exclusion(target)
 		return
 	}
 	pin, id, err := dir.openFile(filepath.Base(target), false, identity{})
@@ -355,8 +372,15 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 		}
 		return
 	}
-	if err := pin.close(); err != nil {
+	actual, err := pin.resourcePath(target)
+	if err := errors.Join(err, pin.close()); err != nil {
 		e.access(err)
+		return
+	}
+	if e.excluded.blocks(actual) {
+		if !suffix || e.countMatch() {
+			e.exclusion(actual)
+		}
 		return
 	}
 	if expected != (identity{}) && id != expected {
@@ -368,4 +392,12 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 	}
 	req := FileRequest{Path: target, Origin: e.origin, Directory: ticket}
 	e.result.Candidates = append(e.result.Candidates, Candidate{req, id})
+}
+
+func (e *expansion) exclusion(path string) {
+	if !allowedName(path) {
+		e.access(ErrDenied)
+		return
+	}
+	e.access(&AccessError{Status: ResourceExcluded})
 }

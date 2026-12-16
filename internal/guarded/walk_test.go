@@ -170,7 +170,7 @@ func TestIncludeTraversalWithGlobAndBudget(t *testing.T) {
 	}
 	// The first three arguments consume 3 directory operations and 3 entries.
 	// The next line cannot finish its expansion after this remaining entry.
-	f.d.entries = MaxDiscoveryEntries - 4
+	f.d.budget.used[DiscoveryEntries] = MaxDiscoveryEntries - 4
 	got := f.run()
 	if !got.Incomplete || !got.Uncertain || !walkHas(got, "include_discovery_limit") ||
 		len(got.Directives) != 6 || got.Directives[5].Record.Raw != "Include extras/*.conf" {

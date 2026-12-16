@@ -21,7 +21,7 @@ func TestInterimContentBoundary(t *testing.T) {
 		"path/filepath":           "Glob Walk WalkDir",
 		"fyne.io/fyne/v2/storage": "Reader",
 		"fyne.io/fyne/v2/dialog":  "NewFileOpen ShowFileOpen",
-		"github.com/k-dawg23/ssh-config-explorer/internal/config": "Lex Parse",
+		"github.com/k-dawg23/ssh-config-explorer/internal/config": "Lex Parse Visit VisitResourceReferences",
 	}
 	for _, dir := range []string{"../../internal", "../../cmd"} {
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -57,12 +57,18 @@ func TestInterimContentBoundary(t *testing.T) {
 					return true
 				}
 				name := sel.Sel.Name
-				if name == "readPrefix" {
+				if name == "readPrefix" || name == "walkClassified" {
 					t.Errorf("%s uses the native data reader in production", fset.Position(sel.Pos()))
 				}
 				if pkg, ok := sel.X.(*ast.Ident); ok &&
 					strings.Contains(" "+qualifiers[pkg.Name]+" ", " "+name+" ") {
-					t.Errorf("%s uses %s.%s before classification is available", fset.Position(sel.Pos()), pkg.Name, name)
+					if filepath.ToSlash(path) == "../../internal/guarded/walk.go" && pkg.Name == "config" && name == "Visit" {
+						return true
+					}
+					if filepath.ToSlash(path) == "../../internal/guarded/resources.go" && pkg.Name == "config" && name == "VisitResourceReferences" {
+						return true
+					}
+					t.Errorf("%s uses %s.%s outside the classified boundary", fset.Position(sel.Pos()), pkg.Name, name)
 				}
 				return true
 			})

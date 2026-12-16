@@ -3,9 +3,7 @@ package guarded
 
 import (
 	"errors"
-	"io"
 	"path/filepath"
-	"strings"
 	"sync"
 )
 
@@ -29,22 +27,6 @@ func validParts(parts []string) bool {
 		}
 	}
 	return true
-}
-
-func allowedName(path string) bool {
-	name := strings.ToLower(filepath.Base(path))
-	if strings.HasPrefix(name, "id_") || strings.HasPrefix(name, "ssh_host_") ||
-		strings.HasSuffix(name, ".pub") || strings.HasSuffix(name, ".pem") ||
-		strings.HasSuffix(name, ".key") || strings.HasSuffix(name, ".ppk") {
-		return false
-	}
-	switch name {
-	case "authorized_keys", "authorized_keys2", "known_hosts", "known_hosts.old",
-		"known_hosts2", "ssh_known_hosts", "ssh_known_hosts2", "sshrc", "rc":
-		return false
-	default:
-		return true
-	}
 }
 
 // approval pins one file identity and its parent for review. The session
@@ -71,6 +53,10 @@ func pinFile(path string) (*approval, error) {
 	pin, id, err := scope.openFile(filepath.Base(path), false, identity{})
 	if err != nil {
 		return nil, errors.Join(err, scope.close())
+	}
+	actual, err := pin.resourcePath(path)
+	if err != nil || !allowedName(actual) {
+		return nil, errors.Join(ErrDenied, err, pin.close(), scope.close())
 	}
 	return &approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope}, nil
 }
@@ -124,40 +110,4 @@ func (a *approval) verify(path string) error {
 		return ErrDenied
 	}
 	return nil
-}
-
-// readPrefix reads at most limit bytes after revalidating the approved path,
-// parent and file on native handles. Only tests use it before classification.
-func (a *approval) readPrefix(path string, limit int) ([]byte, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if limit < 1 || limit > MaxPrefix {
-		return nil, ErrDenied
-	}
-	scope, err := a.verifiedParent(path)
-	if err != nil {
-		return nil, err
-	}
-	defer scope.close()
-	handle, _, err := scope.openFile(filepath.Base(path), true, a.file)
-	if err != nil {
-		return nil, err
-	}
-	defer handle.close()
-	before, err := handle.snapshot()
-	if err != nil || before.id != a.file {
-		return nil, ErrDenied
-	}
-	prefix := make([]byte, limit)
-	n, err := io.ReadFull(handle, prefix)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		clear(prefix)
-		return nil, err
-	}
-	after, err := handle.snapshot()
-	if err != nil || after != before {
-		clear(prefix)
-		return nil, ErrDenied
-	}
-	return prefix[:n:n], nil
 }

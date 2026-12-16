@@ -31,6 +31,9 @@ func (f nativeFile) Read(b []byte) (int, error) {
 	}
 }
 
+// The Linux guard permits neither path aliases through links nor hard links.
+func (f nativeFile) resourcePath(path string) (string, error) { return path, nil }
+
 type identity struct {
 	device uint64
 	inode  uint64
