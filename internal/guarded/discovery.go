@@ -171,7 +171,9 @@ func (e *expansion) warn(code, message string) {
 
 func (e *expansion) access(err error) {
 	var access *AccessError
-	if errors.As(err, &access) {
+	if errors.Is(err, errLookupUnverified) {
+		e.warn("include_"+string(LookupUnverified), lookupUnverifiedMessage)
+	} else if errors.As(err, &access) {
 		e.warn("include_"+string(access.Status), "Include access is unresolved under the current session grants.")
 	} else {
 		e.warn("include_guard_rejected", "Include metadata could not be verified by the native guard.")
@@ -261,6 +263,10 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		}
 		return true
 	})
+	if errors.Is(err, errLookupUnverified) {
+		e.access(err)
+		return
+	}
 	if err != nil {
 		e.warn("include_enumeration_incomplete", "Guarded directory enumeration did not complete.")
 		return

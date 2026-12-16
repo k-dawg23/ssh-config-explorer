@@ -24,6 +24,7 @@ const (
 	InvalidRequest            Status = "invalid_request"
 	RootRequired              Status = "root_required"
 	GuardRejected             Status = "guard_rejected"
+	LookupUnverified          Status = "linux_lookup_unverified"
 	BudgetExhausted           Status = "budget_exhausted"
 	ClassificationUnavailable Status = "classification_unavailable"
 	ResourceExcluded          Status = "resource_excluded"
@@ -98,7 +99,7 @@ func (s *Session) SelectRoot(path string) (Review, error) {
 	path = filepath.Clean(path)
 	file, err := pinFile(path)
 	if err != nil {
-		return Review{}, &AccessError{Status: GuardRejected, cause: err}
+		return Review{}, guardAccessError(err)
 	}
 	s.epoch = new(byte)
 	s.root = &review{epoch: s.epoch, status: Pending, req: FileRequest{Path: path}, file: file}
@@ -125,7 +126,7 @@ func (s *Session) ReviewDirectory(path string) (Review, error) {
 		}
 		if err == nil && dir.id == r.dir.id {
 			if err := dir.close(); err != nil {
-				return Review{}, &AccessError{Status: GuardRejected, cause: err}
+				return Review{}, guardAccessError(err)
 			}
 			return Review{r}, nil
 		}
@@ -135,7 +136,10 @@ func (s *Session) ReviewDirectory(path string) (Review, error) {
 		if dir != nil {
 			err = errors.Join(err, dir.close())
 		}
-		return Review{}, &AccessError{Status: GuardRejected, cause: err}
+		return Review{}, guardAccessError(err)
+	}
+	if err := dir.keepIdentityPin(); err != nil {
+		return Review{}, guardAccessError(errors.Join(err, dir.close()))
 	}
 	r := &review{epoch: s.epoch, status: Pending, req: FileRequest{Path: path}, dir: dir}
 	s.active[r] = struct{}{}
@@ -192,11 +196,11 @@ func (s *Session) reviewFile(req FileRequest, observed identity) (Review, error)
 		if file != nil {
 			err = errors.Join(err, file.Close())
 		}
-		return Review{}, &AccessError{Status: GuardRejected, cause: err}
+		return Review{}, guardAccessError(err)
 	}
 	if existing != nil {
 		if err := file.Close(); err != nil {
-			return Review{}, &AccessError{Status: GuardRejected, cause: err}
+			return Review{}, guardAccessError(err)
 		}
 		return Review{existing}, nil
 	}
@@ -428,7 +432,15 @@ func (s *Session) pending(ticket Review, directory bool) (*review, error) {
 }
 
 func (s *Session) guardFailure(r *review, cause error) error {
-	return &AccessError{Status: GuardRejected, cause: errors.Join(cause, s.retire(r, Invalidated))}
+	return guardAccessError(errors.Join(cause, s.retire(r, Invalidated)))
+}
+
+func guardAccessError(cause error) *AccessError {
+	status := GuardRejected
+	if errors.Is(cause, errLookupUnverified) {
+		status = LookupUnverified
+	}
+	return &AccessError{Status: status, cause: cause}
 }
 
 func (s *Session) retire(r *review, reason Status) error {

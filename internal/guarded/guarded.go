@@ -12,6 +12,10 @@ const MaxPathDepth = 64
 
 var ErrDenied = errors.New("guarded file access denied")
 
+const lookupUnverifiedMessage = "Linux requires verified case-sensitive lookup in every containing directory."
+
+var errLookupUnverified = errors.New("case-sensitive directory lookup could not be verified")
+
 // ValidPath validates the spelling of a native absolute path without filesystem I/O.
 func ValidPath(path string) bool {
 	return validNativePath(path)
@@ -57,6 +61,9 @@ func pinFile(path string) (*approval, error) {
 	actual, err := pin.resourcePath(path)
 	if err != nil || !allowedName(actual) {
 		return nil, errors.Join(ErrDenied, err, pin.close(), scope.close())
+	}
+	if err := scope.keepIdentityPin(); err != nil {
+		return nil, errors.Join(err, pin.close(), scope.close())
 	}
 	return &approval{path: path, parent: scope.id, file: id, pin: pin, scope: scope}, nil
 }

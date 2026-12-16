@@ -179,6 +179,9 @@ func (p *parent) close() error {
 	return err
 }
 
+// Windows retains the guarded handle chain to pin the reviewed route.
+func (p *parent) keepIdentityPin() error { return nil }
+
 func (p *parent) hasDirectory(observed directoryObservation) bool {
 	// openParent retains the native volume root and one handle per component.
 	depth := strings.Count(observed.path[len(filepath.VolumeName(observed.path)):], `\`)

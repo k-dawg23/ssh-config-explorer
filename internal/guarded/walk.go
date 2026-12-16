@@ -154,6 +154,8 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 		switch status {
 		case includeCycle:
 			message = "Include returns to a file already on the active ancestry."
+		case LookupUnverified:
+			message = lookupUnverifiedMessage
 		case BudgetExhausted:
 			message = "The load's processing budget is exhausted."
 		case ResourceExcluded:
