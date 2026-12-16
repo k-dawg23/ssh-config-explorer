@@ -57,14 +57,15 @@ func Parse(input Result) Configuration {
 // Visit processes admitted text in encounter order. The caller can walk an
 // Include synchronously before scanning the next parent directive. Available
 // is consulted for every directive so nested visits share the same budget.
-func Visit(source Source, content []byte, available func() bool, emit func(*Directive, *Scope, []Diagnostic, bool) bool) {
+// If the caller stops the scan, Visit returns the first unscanned line, if any.
+func Visit(source Source, content []byte, available func() bool, emit func(*Directive, *Scope, []Diagnostic, bool) bool) Location {
 	scan := newSourceScanner(source, content)
 	out := Configuration{Scopes: []Scope{{Kind: GlobalScope}}}
 	current := 0
 	for {
 		record, diagnostic := scan.next(available())
 		if record == nil && diagnostic == nil {
-			return
+			return Location{}
 		}
 		out.Diagnostics = nil
 		if diagnostic != nil {
@@ -81,7 +82,10 @@ func Visit(source Source, content []byte, available func() bool, emit func(*Dire
 			}
 		}
 		if !emit(directive, scope, out.Diagnostics, scan.incomplete) {
-			return
+			if len(scan.remaining) != 0 {
+				return Location{Source: source.ID, Line: scan.line + 1}
+			}
+			return Location{}
 		}
 	}
 }

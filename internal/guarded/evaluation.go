@@ -5,101 +5,70 @@ import (
 	"github.com/k-dawg23/ssh-config-explorer/internal/evaluator"
 )
 
-// EvaluationInput translates admitted walk occurrences into pure evaluator
-// events. Incompleteness without a precise position is conservatively placed
-// before all records; this can make a known winner provisional.
+// EvaluationInput interleaves admitted directives and traversal issues in
+// encounter order, then resolves each occurrence's enclosing Include activity.
 func (w WalkResult) EvaluationInput(host string) []evaluator.Event {
-	events := make([]evaluator.Event, 0, len(w.Directives)+1)
-	type key struct {
+	events := make([]evaluator.Event, 0, len(w.Directives)+len(w.issues))
+	if w.Incomplete && len(w.issues) == 0 {
+		// A summary without any position evidence could precede every record.
+		events = append(events, evaluator.Event{Missing: true, Scope: config.Scope{Kind: config.GlobalScope}})
+	}
+	type site struct {
 		occurrence int
 		location   config.Location
 	}
-	includeSites := map[key]bool{}
-	for _, directive := range w.Directives {
-		if directive.Include {
-			includeSites[key{directive.Occurrence, directive.Record.Location}] = true
+	includeActivity := map[site]evaluator.Activity{}
+	occurrenceActivity := map[int]evaluator.Activity{}
+	event := func(occurrence, scope int, record config.Record) evaluator.Event {
+		ev := evaluator.Event{
+			Record: record, Scope: config.Scope{Kind: config.UncertainScope},
+			Source: config.Source{ID: record.Location.Source}, Enclosing: evaluator.Unknown,
 		}
-	}
-	missing := map[key]bool{}
-	unknownPosition := false
-	for _, diagnostic := range w.Diagnostics {
-		if diagnostic.Code == "unsupported_match" {
-			continue
+		if scope >= 0 && scope < len(w.Scopes) {
+			ev.Scope = w.Scopes[scope]
 		}
-		site := key{diagnostic.Occurrence, diagnostic.Location}
-		if includeSites[site] {
-			missing[site] = true
-		} else {
-			unknownPosition = true
-		}
-	}
-	for _, expansion := range w.Includes {
-		if expansion.Incomplete {
-			missing[key{expansion.Occurrence, expansion.Origin}] = true
-		}
-	}
-	if w.Incomplete && len(missing) == 0 {
-		unknownPosition = true
-	}
-	if w.Uncertain && len(w.Diagnostics) == 0 && len(missing) == 0 {
-		unknownPosition = true
-	}
-	if unknownPosition {
-		events = append(events, evaluator.Event{Missing: true, Scope: config.Scope{Kind: config.GlobalScope}})
-	}
-	gates := map[key]evaluator.Activity{}
-	occurrenceGate := map[int]evaluator.Activity{}
-	for i, occ := range w.Occurrences {
-		if occ.Parent < 0 {
-			occurrenceGate[i] = evaluator.Active
-			continue
-		}
-		if len(occ.Source.IncludeChain) == 0 {
-			occurrenceGate[i] = evaluator.Unknown
-			continue
-		}
-		gate, ok := gates[key{occ.Parent, occ.Source.IncludeChain[len(occ.Source.IncludeChain)-1]}]
-		// Parents' directives are processed below, not at occurrence allocation time.
-		if ok {
-			occurrenceGate[i] = gate
-		}
-	}
-	for _, d := range w.Directives {
-		gate, ok := occurrenceGate[d.Occurrence]
-		if !ok {
-			if d.Occurrence < 0 || d.Occurrence >= len(w.Occurrences) {
+		if occurrence == -1 {
+			ev.Enclosing = evaluator.Active
+		} else if occurrence >= 0 && occurrence < len(w.Occurrences) {
+			occ := w.Occurrences[occurrence]
+			ev.Source = occ.Source
+			gate, ok := occurrenceActivity[occurrence]
+			if !ok {
 				gate = evaluator.Unknown
-			} else {
-				occ := w.Occurrences[d.Occurrence]
 				if occ.Parent < 0 {
 					gate = evaluator.Active
-				} else if len(occ.Source.IncludeChain) > 0 {
-					gate, ok = gates[key{occ.Parent, occ.Source.IncludeChain[len(occ.Source.IncludeChain)-1]}]
-					if !ok {
-						gate = evaluator.Unknown
+				} else if chain := occ.Source.IncludeChain; len(chain) != 0 {
+					if activity, found := includeActivity[site{occ.Parent, chain[len(chain)-1]}]; found {
+						gate = activity
 					}
-				} else {
-					gate = evaluator.Unknown
 				}
+				occurrenceActivity[occurrence] = gate
 			}
-			occurrenceGate[d.Occurrence] = gate
+			ev.Enclosing = gate
 		}
-		scope := config.Scope{Kind: config.UncertainScope}
-		if d.Scope >= 0 && d.Scope < len(w.Scopes) {
-			scope = w.Scopes[d.Scope]
-		}
-		source := config.Source{}
-		if d.Occurrence >= 0 && d.Occurrence < len(w.Occurrences) {
-			source = w.Occurrences[d.Occurrence].Source
-		}
-		ev := evaluator.Event{Record: d.Record, Scope: scope, Source: source, Enclosing: gate}
-		events = append(events, ev)
-		if d.Include {
-			gates[key{d.Occurrence, d.Record.Location}] = evaluator.ScopeActivity(host, scope, gate)
-			if missing[key{d.Occurrence, d.Record.Location}] {
-				events = append(events, evaluator.Event{Missing: true, Scope: scope, Enclosing: gate})
-			}
+		return ev
+	}
+
+	issues := w.issues
+	emitIssues := func(before int) {
+		for len(issues) != 0 && issues[0].before == before {
+			issue := issues[0]
+			ev := event(issue.occurrence, issue.scope, config.Record{Location: issue.location})
+			ev.Missing = issue.kind == missingInput
+			ev.Invalid = issue.kind != missingInput
+			ev.Incomplete = issue.kind == incompleteRefresh
+			events = append(events, ev)
+			issues = issues[1:]
 		}
 	}
+	for i, directive := range w.Directives {
+		emitIssues(i)
+		ev := event(directive.Occurrence, directive.Scope, directive.Record)
+		events = append(events, ev)
+		if directive.Include {
+			includeActivity[site{directive.Occurrence, directive.Record.Location}] = evaluator.ScopeActivity(host, ev.Scope, ev.Enclosing)
+		}
+	}
+	emitIssues(len(w.Directives))
 	return events
 }

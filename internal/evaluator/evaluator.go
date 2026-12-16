@@ -73,11 +73,13 @@ const (
 // Event is an ordered occurrence. A missing event represents unprocessed input
 // at that point, with its possible activity supplied by the traversal.
 type Event struct {
-	Record    config.Record
-	Scope     config.Scope
-	Source    config.Source
-	Enclosing Activity
-	Missing   bool
+	Record     config.Record
+	Scope      config.Scope
+	Source     config.Source
+	Enclosing  Activity
+	Missing    bool
+	Invalid    bool // Diagnostic without a directive or missing input.
+	Incomplete bool // Traversal reported an incomplete operation without missing input at this event.
 }
 type Value struct {
 	Value      string
@@ -106,6 +108,11 @@ func Evaluate(host string, events []Event) Result {
 		}
 	}
 	for _, e := range events {
+		out.Incomplete = out.Incomplete || e.Incomplete
+		if e.Invalid {
+			out.Unsupported = true
+			continue
+		}
 		a := e.Enclosing
 		if a > Unknown {
 			a = Unknown
