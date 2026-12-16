@@ -49,8 +49,25 @@ jobs:
           test -z "$(gofmt -l cmd internal)"
           go mod verify
           go vet ./...
-          go test -v ./...
-          go test -race ./internal/...
+          echo "Runner image: $ImageOS ($ImageVersion)"
+          cat /etc/os-release
+          uname -a
+          echo "Working directory: $PWD; original TMPDIR: ${TMPDIR:-<unset>}"
+          fixture_root=$(mktemp -d /tmp/sce.XXXXXX)
+          trap 'rm -rf -- "$fixture_root"' EXIT
+          mkdir "$fixture_root/ordinary" "$fixture_root/race" "$fixture_root/build"
+          echo "Fixture root: $fixture_root"
+          findmnt -T / -o ID,TARGET,SOURCE,FSTYPE,OPTIONS
+          findmnt -T "$PWD" -o ID,TARGET,SOURCE,FSTYPE,OPTIONS
+          findmnt -T "$fixture_root" -o ID,TARGET,SOURCE,FSTYPE,OPTIONS
+          test "$(realpath -e "$fixture_root")" = "$fixture_root"
+          test "$(findmnt -n -o ID -T /)" = "$(findmnt -n -o ID -T "$fixture_root")"
+          test "$(findmnt -n -o FSTYPE -T "$fixture_root")" = ext4
+          export GOTMPDIR="$fixture_root/build"
+          echo 'Ordinary tests (isolated fixtures; uncached)'
+          TMPDIR="$fixture_root/ordinary" go test -p 1 -count=1 -v ./...
+          echo 'Race tests (isolated fixtures; uncached)'
+          TMPDIR="$fixture_root/race" go test -p 1 -count=1 -race -v ./internal/...
       - name: Native build and X11 smoke
         run: |
           go build -trimpath -buildvcs=true -o build/ ./cmd/ssh-config-explorer
