@@ -49,7 +49,7 @@ func (candidateEvidence) corroborate(windowsNames) error { return nil }
 
 func (p *parent) verifyScope(*parent) error { return nil }
 
-func (e candidateEvidence) screen(excluded *sensitivePaths) (resourceMappings, error) {
+func (e candidateEvidence) screen(excluded *sensitivePaths, _ *nativeFile) (resourceMappings, error) {
 	if excluded.blocks(string(e)) {
 		return resourceMappings{}, &AccessError{Status: ResourceExcluded}
 	}

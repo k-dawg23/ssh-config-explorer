@@ -63,29 +63,73 @@ func (d *Discovery) walkClassified(root Review, req FileRequest, directories map
 
 func (d *Discovery) walkSources(root Review, req FileRequest, directories map[string]Review, files map[FileRequest]Review,
 	supplied func(config.Source) config.Configuration, classify bool) WalkResult {
+	s := d.session
+	s.walkMu.Lock()
+	defer s.walkMu.Unlock()
+
 	w := includeWalk{
 		discovery: d, directories: directories, files: files, supplied: supplied, classify: classify,
 		result: WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}},
 	}
+	origin := config.Location{Source: config.SourceID(req.Path), Line: 1}
+	if req.Origin != (config.Location{}) || req.Directory != (Review{}) {
+		w.diagnostic(-1, origin, string(InvalidRequest), "The walk requires the explicitly selected root.")
+		return w.result
+	}
+	s.mu.Lock()
+	err := d.current()
+	revision := s.revocations
+	if err == nil {
+		if s.exclusions.full || d.budget.directives >= config.MaxRecords ||
+			!d.budget.reserve(FileAttempts, d.accounting) {
+			err = &AccessError{Status: BudgetExhausted}
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		w.fileDiagnostic(-1, origin, err)
+		return w.result
+	}
 	if classify {
-		w.excluded = new(sensitivePaths)
+		w.pass = new(byte)
+		w.visited = make(map[config.SourceID]struct{})
 		w.workDir, _ = os.Getwd()
 	}
-	if req.Origin != (config.Location{}) || req.Directory != (Review{}) {
-		w.diagnostic(-1, config.Location{Source: config.SourceID(req.Path), Line: 1},
-			string(InvalidRequest), "The walk requires the explicitly selected root.")
-		return w.result
-	}
-	d.session.mu.Lock()
-	allowed := d.budget.reserve(FileAttempts, d.accounting)
-	d.session.mu.Unlock()
-	if !allowed {
-		w.diagnostic(-1, config.Location{Source: config.SourceID(req.Path), Line: 1},
-			string(BudgetExhausted), "The load's file processing budget is exhausted.")
-		return w.result
-	}
 	w.visit(root, Candidate{Request: req}, -1, 0, nil)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := d.current(); err != nil || revision != s.revocations {
+		if err == nil {
+			err = &AccessError{Status: Invalidated}
+		}
+		w.result = WalkResult{Scopes: []config.Scope{{Kind: config.GlobalScope}}}
+		w.fileDiagnostic(-1, origin, err)
+		return w.result
+	}
+	if classify && d.budget.refresh && w.refreshReady() {
+		if err := s.exclusions.finishRefresh(w.pass, w.visited, w.result.Incomplete); err != nil {
+			w.fileDiagnostic(-1, origin, guardAccessError(err))
+		}
+		d.budget.refresh = false
+	}
 	return w.result
+}
+
+// A policy refusal can coexist with a completed rebuild. When it does, keep
+// evidence from sources whose scope could have been hidden by that refusal.
+func (w *includeWalk) refreshReady() bool {
+	if len(w.visited) == 0 || w.stopped {
+		return false
+	}
+	for _, diag := range w.result.Diagnostics {
+		switch diag.Code {
+		case string(ResourceExcluded), "include_" + string(ResourceExcluded), "include_unmatched", "unsupported_match":
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 const includeCycle Status = "include_cycle"
@@ -96,7 +140,8 @@ type includeWalk struct {
 	files       map[FileRequest]Review
 	supplied    func(config.Source) config.Configuration
 	classify    bool
-	excluded    *sensitivePaths
+	pass        *byte
+	visited     map[config.SourceID]struct{}
 	workDir     string
 	stack       []identity
 	stopped     bool
@@ -119,58 +164,13 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 		origin = config.Location{Source: config.SourceID(req.Path), Line: 1}
 	}
 	source := config.Source{ID: config.SourceID(req.Path), IncludeChain: chain}
-	var id identity
-	var content []byte
 	if ticket == (Review{}) && parent != -1 {
 		w.diagnostic(parent, origin, "include_file_consent", "Include requires an individual file decision.")
 		return
 	}
-	err := w.discovery.session.withFileDecision(ticket, req, nil, true, func(file *approval, path string) error {
-		id = file.file
-		if candidate.id != (identity{}) && candidate.id != id {
-			return &AccessError{Status: Invalidated}
-		}
-		for _, ancestor := range w.stack {
-			if ancestor == id {
-				return &AccessError{Status: includeCycle}
-			}
-		}
-		if w.classify {
-			var err error
-			content, err = file.readClassified(path, parent != -1, w.excluded, &w.discovery.budget)
-			return err
-		}
-		if w.supplied == nil {
-			return &AccessError{Status: ClassificationUnavailable}
-		}
-		return nil
-	})
+	id, content, err := w.admit(ticket, candidate, source, parent != -1)
 	if err != nil {
-		status := GuardRejected
-		if access, ok := err.(*AccessError); ok {
-			status = access.Status
-		}
-		message := "Configuration source is unresolved under the current file decision."
-		switch status {
-		case includeCycle:
-			message = "Include returns to a file already on the active ancestry."
-		case LookupUnverified:
-			message = lookupUnverifiedMessage
-		case AliasUnverified, AliasChanged:
-			message = aliasMessage(status)
-		case BudgetExhausted:
-			message = "The load's processing budget is exhausted."
-		case ResourceExcluded:
-			message = "The path is excluded by the SSH resource policy."
-		case ProhibitedContent:
-			message = "Configuration source contains prohibited content."
-		case AmbiguousContent:
-			message = "Configuration source could not be identified as configuration text."
-		case FileTooLarge:
-			message = "Configuration source exceeds the 1 MiB limit."
-		}
-		w.diagnostic(parent, origin, string(status), message)
-		w.stopped = status == BudgetExhausted
+		w.fileDiagnostic(parent, origin, err)
 		return
 	}
 	occurrence := len(w.result.Occurrences)
@@ -179,7 +179,6 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 	defer func() { w.stack = w.stack[:len(w.stack)-1] }()
 	if w.classify {
 		defer clear(content)
-		w.excluded.collect(content, source, w.discovery.home, w.workDir)
 		w.visitAdmitted(content, source, occurrence, inherited)
 		return
 	}
@@ -194,9 +193,9 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 		if w.stopped {
 			return
 		}
-		if len(w.result.Directives) == config.MaxRecords {
+		if w.discovery.budget.directives == config.MaxRecords {
 			w.diagnostic(occurrence, directive.Record.Location, "directive_limit", "The load's directive record limit is exhausted.")
-			w.stopped = true
+			w.stopAtDirectiveLimit()
 			return
 		}
 		for len(diagnostics) > 0 && diagnostics[0].Location.Line <= directive.Record.Location.Line {
@@ -218,16 +217,93 @@ func (w *includeWalk) visit(ticket Review, candidate Candidate, parent, inherite
 	for _, diag := range diagnostics {
 		if diag.Code == "record_limit" {
 			w.diagnostic(occurrence, diag.Location, "directive_limit", "The load's directive record limit is exhausted.")
-			w.stopped = true
+			w.stopAtDirectiveLimit()
 			break
 		}
 		w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})
 	}
 }
 
+func (w *includeWalk) admit(ticket Review, candidate Candidate, source config.Source, include bool) (identity, []byte, error) {
+	d := w.discovery
+	s := d.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := d.current(); err != nil {
+		return identity{}, nil, err
+	}
+	var id identity
+	var content []byte
+	err := s.fileDecision(ticket, candidate.Request, nil, true, func(file *approval, path string) error {
+		id = file.file
+		if candidate.id != (identity{}) && candidate.id != id {
+			return &AccessError{Status: Invalidated}
+		}
+		for _, ancestor := range w.stack {
+			if ancestor == id {
+				return &AccessError{Status: includeCycle}
+			}
+		}
+		if w.classify {
+			data, err := file.readClassified(path, include, &s.exclusions, d.budget)
+			if err != nil {
+				return err
+			}
+			if err := s.exclusions.collect(data, source, d.home, w.workDir, w.pass); err != nil {
+				clear(data)
+				return err
+			}
+			w.visited[source.ID] = struct{}{}
+			content = data
+			return nil
+		}
+		if w.supplied == nil {
+			return &AccessError{Status: ClassificationUnavailable}
+		}
+		return nil
+	})
+	return id, content, err
+}
+
+func (w *includeWalk) fileDiagnostic(parent int, origin config.Location, err error) {
+	status := GuardRejected
+	if access, ok := err.(*AccessError); ok {
+		status = access.Status
+	}
+	message := "Configuration source is unresolved under the current file decision."
+	switch status {
+	case includeCycle:
+		message = "Include returns to a file already on the active ancestry."
+	case LookupUnverified:
+		message = lookupUnverifiedMessage
+	case AliasUnverified, AliasChanged:
+		message = aliasMessage(status)
+	case BudgetExhausted:
+		message = "The load's processing budget or exclusion ledger capacity is exhausted."
+	case ResourceExcluded:
+		message = "The path is excluded by the SSH resource policy."
+	case ProhibitedContent:
+		message = "Configuration source contains prohibited content."
+	case AmbiguousContent:
+		message = "Configuration source could not be identified as configuration text."
+	case FileTooLarge:
+		message = "Configuration source exceeds the 1 MiB limit."
+	}
+	w.diagnostic(parent, origin, string(status), message)
+	w.stopped = status == BudgetExhausted || status == Closed || status == Cancelled
+}
+
+func (w *includeWalk) stopAtDirectiveLimit() {
+	d := w.discovery
+	d.session.mu.Lock()
+	d.budget.exhausted = true
+	d.session.mu.Unlock()
+	w.stopped = true
+}
+
 func (w *includeWalk) visitAdmitted(content []byte, source config.Source, occurrence, scope int) {
 	config.Visit(source, content, func() bool {
-		return len(w.result.Directives) < config.MaxRecords
+		return w.discovery.budget.directives < config.MaxRecords
 	}, func(directive *config.Directive, declared *config.Scope, diagnostics []config.Diagnostic, incomplete bool) bool {
 		if incomplete {
 			w.result.Incomplete = true
@@ -236,7 +312,7 @@ func (w *includeWalk) visitAdmitted(content []byte, source config.Source, occurr
 		for _, diag := range diagnostics {
 			if diag.Code == "record_limit" {
 				w.diagnostic(occurrence, diag.Location, "directive_limit", "The load's directive record limit is exhausted.")
-				w.stopped = true
+				w.stopAtDirectiveLimit()
 				return false
 			}
 			w.result.Uncertain = true
@@ -258,6 +334,7 @@ func (w *includeWalk) publishDirective(directive config.Directive, source config
 	if directive.Record.Malformed || w.result.Scopes[directive.Scope].Kind == config.MatchScope {
 		w.result.Uncertain = true
 	}
+	w.discovery.budget.directives++
 	w.result.Directives = append(w.result.Directives, WalkDirective{directive, occurrence})
 	if directive.Include {
 		w.include(occurrence, source, directive)
@@ -276,7 +353,9 @@ func (w *includeWalk) include(occurrence int, source config.Source, directive co
 	}
 	chain := append(append([]config.Location(nil), source.IncludeChain...), origin)
 	for _, argument := range directive.Record.Arguments {
-		expansion := w.discovery.discoverWithExclusions(argument, origin, w.directories, w.supplied != nil, w.excluded)
+		// The classified verification walk keeps the production Windows
+		// wildcard gate. Its listings, where allowed, corroborate aliases.
+		expansion := w.discovery.discoverWithPolicy(argument, origin, w.directories, w.supplied != nil, w.classify, nil)
 		w.result.Includes = append(w.result.Includes, IncludeExpansion{occurrence, origin, argument, expansion})
 		for _, diag := range expansion.Diagnostics {
 			w.result.Diagnostics = append(w.result.Diagnostics, WalkDiagnostic{diag, occurrence})

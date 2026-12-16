@@ -57,10 +57,27 @@ type approval struct {
 	evidence candidateEvidence
 }
 
+func closeCandidatePin(pin nativeFile) error {
+	if pin == 0 {
+		return nil
+	}
+	return pin.close()
+}
+
 // pinFile records the identity using metadata access. It reads no file data.
 func pinFile(path string) (*approval, error) {
+	return pinCandidate(path, nil)
+}
+
+func pinCandidate(path string, excluded *sensitivePaths) (*approval, error) {
 	if !ValidPath(path) || !allowedName(path) {
 		return nil, ErrDenied
+	}
+	if excluded != nil && excluded.full {
+		return nil, &AccessError{Status: BudgetExhausted}
+	}
+	if excluded.blocksReference(path) {
+		return nil, &AccessError{Status: ResourceExcluded}
 	}
 	path = filepath.Clean(path)
 	scope, err := openParent(filepath.Dir(path))
@@ -71,12 +88,15 @@ func pinFile(path string) (*approval, error) {
 	if err != nil {
 		return nil, errors.Join(err, scope.close())
 	}
-	evidence, err := scope.resourceEvidence(pin, path)
-	if err == nil {
-		_, err = evidence.screen(nil)
+	var evidence candidateEvidence
+	if err = excluded.checkObject(id); err == nil {
+		evidence, err = scope.resourceEvidence(pin, path)
+		if err == nil {
+			_, err = evidence.screen(excluded, &pin)
+		}
 	}
 	if err != nil {
-		return nil, errors.Join(ErrDenied, err, pin.close(), scope.close())
+		return nil, errors.Join(ErrDenied, err, closeCandidatePin(pin), scope.close())
 	}
 	if err := scope.keepIdentityPin(); err != nil {
 		return nil, errors.Join(err, pin.close(), scope.close())
@@ -119,23 +139,29 @@ func (a *approval) verifiedParent(path string) (*parent, error) {
 	return scope, nil
 }
 
-func (a *approval) verify(path string) error {
+func (a *approval) verifyCandidate(path string, excluded *sensitivePaths) (err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	scope, err := a.verifiedParent(path)
 	if err != nil {
 		return err
 	}
-	defer scope.close()
+	defer func() { err = errors.Join(err, scope.close()) }()
 	file, id, err := scope.openFile(filepath.Base(path), false, identity{})
 	if err != nil {
 		return err
 	}
-	defer file.close()
+	defer func() { err = errors.Join(err, closeCandidatePin(file)) }()
 	if id != a.file {
 		return ErrDenied
 	}
-	_, err = a.verifyEvidence(scope, file, path)
+	if err := excluded.checkObject(id); err != nil {
+		return err
+	}
+	evidence, err := a.verifyEvidence(scope, file, path)
+	if err == nil && excluded != nil {
+		_, err = evidence.screen(excluded, &file)
+	}
 	return err
 }
 

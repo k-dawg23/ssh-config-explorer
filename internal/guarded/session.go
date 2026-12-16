@@ -76,11 +76,15 @@ func (r *review) matches(req FileRequest) bool {
 // Session owns all authorisation state and native metadata pins. Its zero
 // value can accept a root selection. A Session must not be copied after use.
 type Session struct {
-	mu     sync.Mutex
-	root   *review
-	epoch  *byte
-	active map[*review]struct{}
-	closed bool
+	mu          sync.Mutex
+	walkMu      sync.Mutex
+	root        *review
+	epoch       *byte
+	active      map[*review]struct{}
+	budget      *loadBudget
+	exclusions  sensitivePaths
+	revocations uint64
+	closed      bool
 }
 
 // SelectRoot replaces the previous session and pins the selected file using
@@ -104,6 +108,7 @@ func (s *Session) SelectRoot(path string) (Review, error) {
 		return Review{}, guardAccessError(err)
 	}
 	s.epoch = new(byte)
+	s.budget = new(loadBudget)
 	s.root = &review{epoch: s.epoch, status: Pending, req: FileRequest{Path: path}, file: file}
 	s.active = map[*review]struct{}{s.root: {}}
 	return Review{s.root}, nil
@@ -175,7 +180,11 @@ func (s *Session) reviewFile(req FileRequest, observed identity) (Review, error)
 	if err != nil {
 		return Review{}, err
 	}
-	file, err := pinFile(req.Path)
+	file, err := pinCandidate(req.Path, &s.exclusions)
+	var access *AccessError
+	if errors.As(err, &access) && (access.Status == ResourceExcluded || access.Status == BudgetExhausted) {
+		return Review{}, guardAccessError(err)
+	}
 	if err == nil && directory != nil && directory.dir.id != file.parent {
 		// The discovery path changed between verification and the file pin.
 		return Review{}, &AccessError{Status: GuardRejected, cause: errors.Join(
@@ -279,7 +288,10 @@ func (s *Session) approveFiles(tickets []Review, status Status) error {
 		if _, err := s.discoveryScope(r.req); err != nil {
 			return err
 		}
-		if err := r.file.verify(r.req.Path); err != nil {
+		if err := s.checkExclusion(r.req.Path); err != nil {
+			return err
+		}
+		if err := r.file.verifyCandidate(r.req.Path, &s.exclusions); err != nil {
 			return s.guardFailure(r, err)
 		}
 	}
@@ -378,6 +390,7 @@ func (s *Session) Revoke(ticket Review, reason Status) error {
 	if err != nil {
 		return err
 	}
+	s.revocations++
 	if err := s.retire(r, reason); err != nil {
 		return &AccessError{Status: reason, cause: err}
 	}
@@ -399,7 +412,7 @@ func (s *Session) Close() error {
 	return s.reset(Closed)
 }
 
-func (s *Session) verifyRoot() error {
+func (s *Session) rootDecision() error {
 	if s.closed {
 		return &AccessError{Status: Closed}
 	}
@@ -409,7 +422,27 @@ func (s *Session) verifyRoot() error {
 	if s.root.status != FileApproved {
 		return &AccessError{Status: s.root.status}
 	}
-	if err := s.root.file.verify(s.root.req.Path); err != nil {
+	return nil
+}
+
+func (s *Session) checkExclusion(path string) error {
+	if s.exclusions.full {
+		return &AccessError{Status: BudgetExhausted}
+	}
+	if s.exclusions.blocksReference(path) {
+		return &AccessError{Status: ResourceExcluded}
+	}
+	return nil
+}
+
+func (s *Session) verifyRoot() error {
+	if err := s.rootDecision(); err != nil {
+		return err
+	}
+	if err := s.checkExclusion(s.root.req.Path); err != nil {
+		return err
+	}
+	if err := s.root.file.verifyCandidate(s.root.req.Path, &s.exclusions); err != nil {
 		return s.guardFailure(s.root, err)
 	}
 	return nil
@@ -444,6 +477,10 @@ func (s *Session) pending(ticket Review, directory bool) (*review, error) {
 }
 
 func (s *Session) guardFailure(r *review, cause error) error {
+	outcome := guardAccessError(cause)
+	if outcome.Status == ResourceExcluded || outcome.Status == BudgetExhausted {
+		return outcome
+	}
 	return guardAccessError(errors.Join(cause, s.retire(r, Invalidated)))
 }
 
@@ -457,8 +494,8 @@ func guardAccessError(cause error) *AccessError {
 		status = AliasChanged
 	case errors.Is(cause, errAliasUnverified):
 		status = AliasUnverified
-	case errors.As(cause, &access) && access.Status == ResourceExcluded:
-		status = ResourceExcluded
+	case errors.As(cause, &access) && (access.Status == ResourceExcluded || access.Status == BudgetExhausted):
+		status = access.Status
 	}
 	return &AccessError{Status: status, cause: cause}
 }
@@ -497,6 +534,8 @@ func (s *Session) reset(reason Status) error {
 		err = errors.Join(err, s.retire(r, reason))
 	}
 	s.active = nil
+	s.budget = nil
+	err = errors.Join(err, s.exclusions.clear())
 	if err != nil {
 		return &AccessError{Status: reason, cause: err}
 	}

@@ -2,6 +2,7 @@ package guarded
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -192,7 +193,7 @@ func TestLinuxLookupRecheckedAtApprovalAndAccess(t *testing.T) {
 			err := s.withApprovedFile(ticket, req, d.accounting, func(file *approval, path string) error {
 				folded = true // After session verification and before the classification read.
 				var err error
-				content, err = file.readClassified(path, false, nil, &d.budget)
+				content, err = file.readClassified(path, false, nil, d.budget)
 				return err
 			})
 			statusIs(t, err, LookupUnverified)
@@ -335,5 +336,32 @@ func TestLinuxLookupNativeCasefoldFixture(t *testing.T) {
 		}
 		_, err := s.SelectRoot(path)
 		statusIs(t, err, LookupUnverified)
+	}
+}
+
+func TestLinuxExclusionLedgerLeavesReferencesInert(t *testing.T) {
+	d, _, root, req, ssh := discoveryFixture(t)
+	resourceDir := makeDir(t, ssh, "resource-only")
+	resource := filepath.Join(resourceDir, "synthetic-resource")
+	writeFixture(t, resource, "Host "+withheld+"\n")
+	guardQueries := 0
+	simulateLinuxLookupFlags(t, resourceDir, func() (uint32, error) {
+		guardQueries++
+		return 0, nil
+	})
+	rootText := fmt.Sprintf("IdentityFile %q\n", resource)
+	writeFixture(t, req.Path, rootText)
+	got := d.walkClassified(root, req, nil, nil)
+	if got.Incomplete || guardQueries != 0 || !d.session.exclusions.blocksReference(resource) {
+		t.Fatalf("reference-only route: %d native queries, %+v", guardQueries, got.Diagnostics)
+	}
+
+	rootText = "Include resource-only/synthetic-resource\n"
+	writeFixture(t, req.Path, rootText)
+	start := d.budget.used[InputBytes]
+	got = d.walkClassified(root, req, nil, nil)
+	if !walkHas(got, "include_resource_excluded") || guardQueries != 0 ||
+		d.budget.used[InputBytes]-start != len(rootText) || len(got.Occurrences) != 1 {
+		t.Fatalf("known exclusion: %d native queries, %+v", guardQueries, got.Diagnostics)
 	}
 }

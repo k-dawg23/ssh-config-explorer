@@ -164,16 +164,22 @@ func (a *approval) readClassified(path string, include bool, excluded *sensitive
 	if err != nil {
 		return nil, err
 	}
+	if id != a.file {
+		return nil, errors.Join(ErrDenied, pin.close())
+	}
+	if err := excluded.checkObject(id); err != nil {
+		return nil, errors.Join(err, pin.close())
+	}
 	evidence, aliasErr := a.verifyEvidence(scope, pin, path)
 	before, snapErr := pin.snapshot()
 	if err := errors.Join(aliasErr, snapErr); err != nil {
 		return nil, errors.Join(err, pin.close())
 	}
-	if id != a.file || before.id != a.file {
+	if before.id != a.file {
 		return nil, errors.Join(ErrDenied, pin.close())
 	}
-	mappings, err := evidence.screen(excluded)
-	if closeErr := pin.close(); closeErr != nil {
+	mappings, err := evidence.screen(excluded, &pin)
+	if closeErr := closeCandidatePin(pin); closeErr != nil {
 		return nil, errors.Join(err, closeErr)
 	}
 	if err != nil {

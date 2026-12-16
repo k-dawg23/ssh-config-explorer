@@ -18,8 +18,10 @@ var resourceLimits = [...]int{
 // One budget belongs to one Discovery (load or refresh). Its I/O accounting
 // is serialised by the session lock.
 type loadBudget struct {
-	used      [len(resourceLimits)]int
-	exhausted bool
+	used       [len(resourceLimits)]int
+	directives int
+	exhausted  bool
+	refresh    bool
 }
 
 func (b *loadBudget) remaining(resource Resource) int {

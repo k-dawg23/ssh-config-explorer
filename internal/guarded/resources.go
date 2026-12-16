@@ -1,7 +1,9 @@
 package guarded
 
 import (
+	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/k-dawg23/ssh-config-explorer/internal/config"
@@ -27,46 +29,68 @@ func allowedName(path string) bool {
 	return true
 }
 
+// Each path retains its contributing sources. A pass marks evidence only
+// after a source passes admission. Retiring evidence is a separate step.
 type sensitivePaths struct {
-	paths map[string]struct{}
-	// Windows exclusions proved against native metadata survive other
-	// spellings and repeated occurrences in this walk.
-	objects map[identity]struct{}
+	paths   map[string]map[config.SourceID]*byte
+	objects map[identity]objectExclusion
+	size    int
+	full    bool
+}
+
+type objectExclusion struct {
+	pin        nativeFile
+	references []string // empty for a recognised native filename
 }
 
 func (s *sensitivePaths) blocks(path string) bool {
-	if !allowedName(path) {
-		return true
-	}
+	return !allowedName(path) || s.blocksReference(path)
+}
+
+func (s *sensitivePaths) blocksReference(path string) bool {
+	return s != nil && s.paths[filepath.Clean(path)] != nil
+}
+
+func (s *sensitivePaths) checkObject(id identity) error {
 	if s == nil {
-		return false
+		return nil
 	}
-	_, blocked := s.paths[filepath.Clean(path)]
-	return blocked
+	if s.full {
+		return &AccessError{Status: BudgetExhausted}
+	}
+	if _, blocked := s.objects[id]; blocked {
+		return &AccessError{Status: ResourceExcluded}
+	}
+	return nil
 }
 
 // Record paths from an admitted source before walking any of its Includes.
 // All branches contribute exclusions. No resource path is probed or opened.
-func (s *sensitivePaths) collect(content []byte, source config.Source, home, workDir string) {
+func (s *sensitivePaths) collect(content []byte, source config.Source, home, workDir string, pass *byte) error {
 	from := filepath.Dir(string(source.ID))
 	config.VisitResourceReferences(content, func(argument string) {
-		s.addReference(argument, home, workDir, from)
+		s.addReferenceFrom(argument, home, workDir, from, source.ID, pass)
 	})
+	return s.checkObject(identity{})
 }
 
-func (s *sensitivePaths) addReference(arg, home, workDir, from string) {
+func (s *sensitivePaths) addReferenceFrom(arg, home, workDir, from string, source config.SourceID, pass *byte) {
+	if s.full {
+		return
+	}
+	add := func(path string) { s.record(path, source, pass) }
 	if arg == "" || strings.EqualFold(arg, "none") || strings.ContainsAny(arg, "$%") {
 		return
 	}
 	if arg = filepath.ToSlash(arg); strings.HasPrefix(arg, "~/") {
 		if home != "" {
-			s.add(filepath.Join(home, filepath.FromSlash(arg[2:])))
+			add(filepath.Join(home, filepath.FromSlash(arg[2:])))
 		}
 		return
 	}
 	path := filepath.FromSlash(arg)
 	if filepath.IsAbs(path) {
-		s.add(path)
+		add(path)
 		return
 	}
 	if strings.HasPrefix(arg, "~") || strings.HasPrefix(arg, "/") || filepath.VolumeName(path) != "" {
@@ -76,27 +100,112 @@ func (s *sensitivePaths) addReference(arg, home, workDir, from string) {
 	// plausible local spellings without resolving or using the resource.
 	for _, base := range []string{from, workDir, home, filepath.Join(home, ".ssh")} {
 		if filepath.IsAbs(base) {
-			s.add(filepath.Join(base, path))
+			add(filepath.Join(base, path))
 		}
 	}
 }
 
-func (s *sensitivePaths) add(path string) {
+// Charge retained path and provenance strings against the existing input
+// ceiling. A refusal is sticky for this root because evidence was omitted.
+func (s *sensitivePaths) record(path string, source config.SourceID, pass *byte) {
 	path = filepath.Clean(path)
-	if ValidPath(path) {
-		if s.paths == nil {
-			s.paths = make(map[string]struct{})
-		}
-		s.paths[path] = struct{}{}
-	}
-}
-
-func (s *sensitivePaths) rememberObject(id identity) {
-	if s == nil {
+	if s.full || !ValidPath(path) {
 		return
 	}
-	if s.objects == nil {
-		s.objects = make(map[identity]struct{})
+	contributors := s.paths[path]
+	if _, exists := contributors[source]; !exists {
+		cost := len(path) + len(source)
+		if cost > MaxInputBytes-s.size {
+			s.full = true
+			return
+		}
+		s.size += cost
+		if contributors == nil {
+			if s.paths == nil {
+				s.paths = make(map[string]map[config.SourceID]*byte)
+			}
+			contributors = make(map[config.SourceID]*byte)
+			s.paths[strings.Clone(path)] = contributors
+		}
 	}
-	s.objects[id] = struct{}{}
+	contributors[config.SourceID(strings.Clone(string(source)))] = pass
+}
+
+// Take ownership of the verified metadata handle. Keeping it live prevents
+// a retired native object ID from being reused while the exclusion applies.
+func (s *sensitivePaths) rememberObject(id identity, references []string, pin *nativeFile) error {
+	if s != nil && pin != nil {
+		if err := s.checkObject(id); err != nil {
+			return err
+		}
+		cost := 0
+		for _, reference := range references {
+			cost += len(reference)
+		}
+		if len(s.objects) == MaxFileAttempts || cost > MaxInputBytes-s.size {
+			s.full = true
+			return &AccessError{Status: BudgetExhausted}
+		}
+		if s.objects == nil {
+			s.objects = make(map[identity]objectExclusion)
+		}
+		s.objects[id] = objectExclusion{*pin, references}
+		s.size += cost
+		*pin = 0
+	}
+	return &AccessError{Status: ResourceExcluded}
+}
+
+func (s *sensitivePaths) finishRefresh(pass *byte, visited map[config.SourceID]struct{}, excludedBranches bool) error {
+	for path, contributors := range s.paths {
+		previousCount := len(contributors)
+		for source, seen := range contributors {
+			_, revalidated := visited[source]
+			if seen != pass && (revalidated || !excludedBranches) {
+				delete(contributors, source)
+				s.size -= len(path) + len(source)
+			}
+		}
+		if len(contributors) == 0 {
+			delete(s.paths, path)
+		} else if len(contributors) != previousCount {
+			current := make(map[config.SourceID]*byte, len(contributors))
+			for source, seen := range contributors {
+				current[source] = seen
+			}
+			s.paths[path] = current
+		}
+	}
+	var err error
+	for id, proof := range s.objects {
+		if len(proof.references) == 0 {
+			continue
+		}
+		kept := proof.references[:0]
+		for _, reference := range proof.references {
+			if s.paths[reference] != nil {
+				kept = append(kept, reference)
+			} else {
+				s.size -= len(reference)
+			}
+		}
+		clear(proof.references[len(kept):])
+		if len(kept) == 0 {
+			err = errors.Join(err, proof.pin.close())
+			delete(s.objects, id)
+		} else if len(kept) != len(proof.references) {
+			proof.references = slices.Clone(kept)
+			s.objects[id] = proof
+		}
+	}
+	return err
+}
+
+func (s *sensitivePaths) clear() error {
+	var err error
+	for _, proof := range s.objects {
+		err = errors.Join(err, proof.pin.close())
+	}
+	*s = sensitivePaths{}
+	return err
 }

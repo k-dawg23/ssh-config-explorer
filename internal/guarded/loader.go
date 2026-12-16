@@ -30,13 +30,14 @@ func (s *Session) Load(ticket Review, req FileRequest, accounting Accounting) er
 // withApprovedFile serialises permission checks and native work against
 // revocation and session changes. The file is borrowed for this call only.
 func (s *Session) withApprovedFile(ticket Review, req FileRequest, accounting Accounting, use func(*approval, string) error) error {
-	return s.withFileDecision(ticket, req, accounting, false, use)
-}
-
-// prepaid is used by traversal after discovery has counted an Include candidate.
-func (s *Session) withFileDecision(ticket Review, req FileRequest, accounting Accounting, prepaid bool, use func(*approval, string) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.fileDecision(ticket, req, accounting, false, use)
+}
+
+// fileDecision requires the session lock. Traversal prepays file attempts
+// when it counts the root or discovers an Include candidate.
+func (s *Session) fileDecision(ticket Review, req FileRequest, accounting Accounting, prepaid bool, use func(*approval, string) error) error {
 	r, err := s.lookup(ticket)
 	if err != nil {
 		return err
@@ -57,6 +58,9 @@ func (s *Session) withFileDecision(ticket Review, req FileRequest, accounting Ac
 	if !prepaid && (accounting == nil || !accounting.Reserve(FileAttempts, 1)) {
 		return &AccessError{Status: BudgetExhausted}
 	}
+	if err := s.checkExclusion(req.Path); err != nil {
+		return err
+	}
 	if r != s.root {
 		if err := s.verifyRoot(); err != nil {
 			return err
@@ -65,7 +69,7 @@ func (s *Session) withFileDecision(ticket Review, req FileRequest, accounting Ac
 	if _, err := s.discoveryScope(req); err != nil {
 		return err
 	}
-	if err := r.file.verify(req.Path); err != nil {
+	if err := r.file.verifyCandidate(req.Path, &s.exclusions); err != nil {
 		return s.guardFailure(r, err)
 	}
 	err = use(r.file, req.Path)

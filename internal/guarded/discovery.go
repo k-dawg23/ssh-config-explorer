@@ -76,13 +76,45 @@ type Discovery struct {
 	home       string
 	homeIssue  string
 	accounting Accounting
-	budget     loadBudget
+	budget     *loadBudget
 }
 
+// NewDiscovery joins the current root load and shares its accounting limits.
 func (s *Session) NewDiscovery(accounting Accounting) *Discovery {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.newDiscovery(accounting)
+}
+
+// NewRefresh starts a new budget for the same root. Existing exclusions and
+// grants survive. Outstanding discoveries from the previous load are stale.
+func (s *Session) NewRefresh(accounting Accounting) (*Discovery, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.rootDecision(); err != nil {
+		return nil, err
+	}
+	s.budget = &loadBudget{refresh: true}
+	return s.newDiscovery(accounting), nil
+}
+
+func (s *Session) newDiscovery(accounting Accounting) *Discovery {
 	home, _ := os.UserHomeDir()
 	home, issue := resolveIncludeHome(home, accountHome)
-	return &Discovery{session: s, home: home, homeIssue: issue, accounting: accounting}
+	return &Discovery{session: s, home: home, homeIssue: issue, accounting: accounting, budget: s.budget}
+}
+
+// current requires the session lock.
+func (d *Discovery) current() error {
+	switch {
+	case d.session.closed:
+		return &AccessError{Status: Closed}
+	case d.budget != d.session.budget:
+		return &AccessError{Status: Invalidated}
+	case d.budget == nil:
+		return &AccessError{Status: RootRequired}
+	}
+	return nil
 }
 
 // Discover expands one argument using only the supplied directory grants.
@@ -96,13 +128,30 @@ func (d *Discovery) Discover(argument string, origin config.Location, grants map
 // The synthetic traversal and native tests can exercise the Windows matcher
 // while reference-dependent wildcard results remain unavailable to callers.
 func (d *Discovery) discover(argument string, origin config.Location, grants map[string]Review, synthetic bool) Expansion {
-	return d.discoverWithExclusions(argument, origin, grants, synthetic, nil)
+	return d.discoverWithPolicy(argument, origin, grants, synthetic, false, nil)
 }
 
 func (d *Discovery) discoverWithExclusions(argument string, origin config.Location, grants map[string]Review, synthetic bool, excluded *sensitivePaths) Expansion {
+	return d.discoverWithPolicy(argument, origin, grants, synthetic, excluded != nil, excluded)
+}
+
+func (d *Discovery) discoverWithPolicy(argument string, origin config.Location, grants map[string]Review, synthetic, aliasAware bool, excluded *sensitivePaths) Expansion {
 	d.session.mu.Lock()
 	defer d.session.mu.Unlock()
-	exp := expansion{discovery: d, origin: origin, grants: grants, excluded: excluded}
+	exp := expansion{discovery: d, origin: origin, grants: grants, excluded: excluded, aliasAware: aliasAware || len(d.session.exclusions.paths) != 0}
+	if err := d.current(); err != nil {
+		exp.access(err)
+		exp.result.stopped = true
+		return exp.result
+	}
+	if exp.excluded == nil {
+		exp.excluded = &d.session.exclusions
+	}
+	if exp.excluded.full {
+		exp.warn("include_budget_exhausted", "The root's exclusion ledger capacity is exhausted.")
+		exp.result.stopped = true
+		return exp.result
+	}
 	if d.budget.exhausted {
 		exp.warn("include_discovery_limit", "The load's discovery budget is exhausted.")
 		exp.result.stopped = true
@@ -124,12 +173,12 @@ func (d *Discovery) discoverWithExclusions(argument string, origin config.Locati
 	last := target.parts[len(target.parts)-1]
 	if !last.glob && !allowedName(last.name) {
 		if exp.reserve(FileAttempts) {
-			exp.exclusion(last.name)
+			exp.exclusion()
 		}
-		exp.result.stopped = d.budget.exhausted
+		exp.result.stopped = d.budget.exhausted || exp.excluded.full
 		return exp.result
 	}
-	if err := d.session.verifyRoot(); err != nil {
+	if err := d.session.rootDecision(); err != nil {
 		exp.access(err)
 		return exp.result
 	}
@@ -140,10 +189,10 @@ func (d *Discovery) discoverWithExclusions(argument string, origin config.Locati
 		}
 	}
 	exp.expand(target.base, target.parts, directoryObservation{})
-	if d.budget.exhausted || exp.matchLimit {
+	if d.budget.exhausted || exp.excluded.full || exp.matchLimit {
 		exp.result.Candidates = nil
 	}
-	exp.result.stopped = d.budget.exhausted
+	exp.result.stopped = d.budget.exhausted || exp.excluded.full
 	slices.SortFunc(exp.result.Candidates, func(a, b Candidate) int {
 		return strings.Compare(a.Request.Path, b.Request.Path)
 	})
@@ -159,6 +208,7 @@ type expansion struct {
 	origin     config.Location
 	grants     map[string]Review
 	excluded   *sensitivePaths
+	aliasAware bool
 	result     Expansion
 	wildcard   bool
 	matches    int
@@ -208,6 +258,10 @@ func (e *expansion) directory(dir string, observed directoryObservation) (*paren
 	if !e.reserve(DiscoveryDirectories) {
 		return nil, Review{}
 	}
+	if err := e.discovery.session.verifyRoot(); err != nil {
+		e.access(err)
+		return nil, Review{}
+	}
 	handle, err := e.discovery.session.verifiedDirectory(r, dir)
 	if err != nil {
 		e.access(err)
@@ -235,8 +289,12 @@ func (e *expansion) reserve(resource Resource) bool {
 	return false
 }
 
+func (e *expansion) stopped() bool {
+	return e.discovery.budget.exhausted || (e.excluded != nil && e.excluded.full)
+}
+
 func (e *expansion) expand(dir string, parts []includeComponent, observed directoryObservation) {
-	if e.discovery.budget.exhausted || e.matchLimit {
+	if e.stopped() || e.matchLimit {
 		return
 	}
 	part := parts[0]
@@ -273,7 +331,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 			names = append(names, entry)
 		}
 		return true
-	}, e.excluded != nil)
+	}, e.aliasAware)
 	if errors.Is(err, errLookupUnverified) || errors.Is(err, errAliasUnverified) || errors.Is(err, errAliasChanged) {
 		e.access(err)
 		return
@@ -282,7 +340,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		e.warn("include_enumeration_incomplete", "Guarded directory enumeration did not complete.")
 		return
 	}
-	if e.discovery.budget.exhausted {
+	if e.stopped() {
 		return
 	}
 	slices.SortFunc(names, func(a, b directoryName) int { return strings.Compare(a.name, b.name) })
@@ -305,7 +363,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 		} else if entry.kind == unresolvedEntry {
 			e.warn("include_entry_unsupported", "A matching intermediate entry cannot be traversed safely.")
 		}
-		if e.discovery.budget.exhausted || e.matchLimit {
+		if e.stopped() || e.matchLimit {
 			return
 		}
 	}
@@ -314,7 +372,7 @@ func (e *expansion) expand(dir string, parts []includeComponent, observed direct
 // Verify that the enumerated handle still belongs to the consented pathname
 // before releasing results. Candidate review checks the identities again.
 func (e *expansion) verifyExpansionDirectory(ticket Review, path string, candidates, directories int) {
-	if e.discovery.budget.exhausted || e.matchLimit {
+	if e.stopped() || e.matchLimit {
 		return
 	}
 	if _, err := e.discovery.session.checkDirectory(ticket, path); err != nil {
@@ -338,11 +396,15 @@ func (e *expansion) literal(dir, name string, observed directoryObservation) {
 	}
 	if e.excluded.blocks(target) {
 		if !discovered || e.countMatch() {
-			e.exclusion(target)
+			e.exclusion()
 		}
 		return
 	}
 	if _, granted := e.grants[dir]; !discovered && !granted {
+		if err := e.discovery.session.verifyRoot(); err != nil {
+			e.access(err)
+			return
+		}
 		e.result.Candidates = append(e.result.Candidates, Candidate{Request: FileRequest{Path: target, Origin: e.origin}})
 		return
 	}
@@ -370,7 +432,7 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 		return
 	}
 	if e.excluded.blocks(target) {
-		e.exclusion(target)
+		e.exclusion()
 		return
 	}
 	pin, id, err := dir.openFile(filepath.Base(target), false, identity{})
@@ -399,14 +461,17 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 		}
 		return
 	}
-	evidence, err := dir.resourceEvidence(pin, target)
-	err = errors.Join(err, pin.close())
-	if err == nil {
-		err = evidence.corroborate(expected.names)
+	if err = e.excluded.checkObject(id); err == nil {
+		var evidence candidateEvidence
+		evidence, err = dir.resourceEvidence(pin, target)
+		if err == nil {
+			err = evidence.corroborate(expected.names)
+		}
+		if err == nil {
+			_, err = evidence.screen(e.excluded, &pin)
+		}
 	}
-	if err == nil {
-		_, err = evidence.screen(e.excluded)
-	}
+	err = errors.Join(err, closeCandidatePin(pin))
 	if err != nil {
 		e.access(err)
 		return
@@ -415,10 +480,6 @@ func (e *expansion) pinMatch(dir *parent, ticket Review, target string, expected
 	e.result.Candidates = append(e.result.Candidates, Candidate{req, id})
 }
 
-func (e *expansion) exclusion(path string) {
-	if !allowedName(path) {
-		e.access(ErrDenied)
-		return
-	}
+func (e *expansion) exclusion() {
 	e.access(&AccessError{Status: ResourceExcluded})
 }

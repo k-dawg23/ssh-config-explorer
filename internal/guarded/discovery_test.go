@@ -63,7 +63,10 @@ func discoveryFixture(t *testing.T) (*Discovery, *discoveryAccounting, Review, F
 	home := makeDir(t, filepath.Dir(req.Path), "synthetic-profile")
 	ssh := makeDir(t, home, ".ssh")
 	a := new(discoveryAccounting)
-	return &Discovery{session: s, home: home, accounting: a}, a, root, req, ssh
+	d := s.NewDiscovery(a)
+	d.home = home
+	d.homeIssue = ""
+	return d, a, root, req, ssh
 }
 
 func candidatePaths(result Expansion) []string {
@@ -106,7 +109,7 @@ func TestIncludePathInterpretation(t *testing.T) {
 		{"a/[[:alpha:]]", "invalid_include_pattern"},
 		{"a/[z-a]", "invalid_include_pattern"},
 		{strings.Repeat("a/", MaxPathDepth) + "z", "include_path_limit"},
-		{"id_synthetic", "include_guard_rejected"},
+		{"id_synthetic", "include_resource_excluded"},
 	} {
 		got := d.Discover(tc.argument, origin, nil)
 		if !got.Incomplete || len(got.Candidates) != 0 || !expansionHas(got, tc.diagnostic) {

@@ -210,7 +210,7 @@ func TestClassifiedWalkExcludesSSHResources(t *testing.T) {
 		files[r] = ticket
 	}
 	got := d.walkClassified(root, req, nil, files)
-	if !got.Incomplete || !walkHas(got, "include_resource_excluded") || !walkHas(got, "include_guard_rejected") ||
+	if !got.Incomplete || !walkHas(got, "include_resource_excluded") ||
 		len(got.Occurrences) != 2 || len(got.Directives) != 3 || got.Occurrences[1].Source.ID != config.SourceID(child) ||
 		d.budget.used[InputBytes] != len(input)+len("User fixture\n") || d.budget.used[FileAttempts] != 4 {
 		t.Fatalf("resource exclusion or budget: %+v, %v", got.Diagnostics, d.budget.used)
@@ -381,21 +381,21 @@ func TestClassifiedRootUsesBoundedNativeAdmission(t *testing.T) {
 	line := "#" + strings.Repeat("x", config.MaxLineBytes-1)
 	exact := "Host synthetic\r\n" + line + "\r\nUser valid\n"
 	writeFixture(t, req.Path, exact)
-	d = s.NewDiscovery(accounting)
+	d = refreshFixture(t, d, accounting)
 	got = d.walkClassified(ticket, req, nil, nil)
 	if got.Incomplete || len(got.Directives) != 2 || d.budget.used[InputBytes] != len(exact) {
 		t.Fatalf("exact physical line limit: %+v", got.Diagnostics)
 	}
 	over := "Host synthetic\r\n" + line + "x\r\nUser unreachable\n"
 	writeFixture(t, req.Path, over)
-	d = s.NewDiscovery(accounting)
+	d = refreshFixture(t, d, accounting)
 	got = d.walkClassified(ticket, req, nil, nil)
 	if !got.Incomplete || !walkHas(got, "line_too_large") || len(got.Directives) != 1 ||
 		d.budget.used[InputBytes] != len(over) {
 		t.Fatalf("physical line overflow: %+v", got.Diagnostics)
 	}
 	writeFixture(t, req.Path, strings.Repeat("x", config.MaxFileBytes+1))
-	d = s.NewDiscovery(accounting)
+	d = refreshFixture(t, d, accounting)
 	got = d.walkClassified(ticket, req, nil, nil)
 	if !got.Incomplete || !walkHas(got, string(FileTooLarge)) || len(got.Occurrences) != 0 ||
 		d.budget.used[InputBytes] != 0 {
@@ -410,7 +410,7 @@ func TestReferencedResourcesExcludedFromGlobAndLiteralDiscovery(t *testing.T) {
 	writeFixture(t, target, "Host "+withheld+"\n")
 	origin := originFor(req.Path, 1)
 	excluded := new(sensitivePaths)
-	excluded.addReference("~/"+filepath.ToSlash(filepath.Join(".ssh", name)), d.home, "", "")
+	excluded.addReferenceFrom("~/"+filepath.ToSlash(filepath.Join(".ssh", name)), d.home, "", "", "", nil)
 	grants := map[string]Review{ssh: grantDirectory(t, d.session, ssh)}
 	for _, pattern := range []string{name, "sensitive-*"} {
 		got := d.discoverWithExclusions(pattern, origin, grants, true, excluded)
@@ -439,4 +439,14 @@ func TestClassifiedDirectiveBudgetFollowsIncludeOrder(t *testing.T) {
 		got.Diagnostics[len(got.Diagnostics)-1].Location != originFor(req.Path, 2) {
 		t.Fatalf("wrong cutoff after Include: %+v, %+v", last, got.Diagnostics)
 	}
+}
+
+func refreshFixture(t *testing.T, d *Discovery, accounting Accounting) *Discovery {
+	t.Helper()
+	refresh, err := d.session.NewRefresh(accounting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refresh.home, refresh.homeIssue = d.home, d.homeIssue
+	return refresh
 }

@@ -108,7 +108,8 @@ func TestWindowsNativeAliasAdmission(t *testing.T) {
 			}
 			opens := observeWindowsDataOpens(t)
 			exclusions := new(sensitivePaths)
-			exclusions.add(tc.reference)
+			t.Cleanup(func() { _ = exclusions.clear() })
+			exclusions.record(tc.reference, "", nil)
 			budget := new(loadBudget)
 			content, err := a.readClassified(tc.candidate, true, exclusions, budget)
 			statusIs(t, err, ResourceExcluded)
@@ -143,7 +144,8 @@ func TestWindowsNativeAliasVerifiedAbsence(t *testing.T) {
 		t.Fatalf("native 8.3 primary did not verify absence: %+v", a.evidence.names)
 	}
 	exclusions := new(sensitivePaths)
-	exclusions.add(filepath.Join(filepath.Dir(path), "OTHER~1"))
+	t.Cleanup(func() { _ = exclusions.clear() })
+	exclusions.record(filepath.Join(filepath.Dir(path), "OTHER~1"), "", nil)
 	opens := observeWindowsDataOpens(t)
 	budget := new(loadBudget)
 	got, err := a.readClassified(path, true, exclusions, budget)
@@ -245,7 +247,8 @@ func TestWindowsNativeAliasCaseSensitiveDirectory(t *testing.T) {
 	opens := observeWindowsDataOpens(t)
 	budget := new(loadBudget)
 	exclusions := new(sensitivePaths)
-	exclusions.add(upper)
+	t.Cleanup(func() { _ = exclusions.clear() })
+	exclusions.record(upper, "", nil)
 	content, err := a.entry.file.readClassified(lower, true, exclusions, budget)
 	if !errors.Is(err, errAliasUnverified) || content != nil || len(*opens) != 0 || budget.used[InputBytes] != 0 {
 		t.Fatalf("comparison in flagged directory: %v, opens %v, budget %v", err, *opens, budget.used)
@@ -319,7 +322,8 @@ func TestWindowsNativeAliasDiscoveryCorroboration(t *testing.T) {
 	writeFixture(t, eligible, "Host synthetic-listed-control\n")
 	short := actualWindowsShortName(t, excluded)
 	exclusions := new(sensitivePaths)
-	exclusions.add(filepath.Join(ssh, short))
+	t.Cleanup(func() { _ = exclusions.clear() })
+	exclusions.record(filepath.Join(ssh, short), "", nil)
 	grants := map[string]Review{ssh: grantDirectory(t, d.session, ssh)}
 	origin := originFor(req.Path, 2)
 	opens := observeWindowsDataOpens(t)

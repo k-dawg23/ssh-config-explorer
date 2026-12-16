@@ -239,15 +239,13 @@ func (m *resourceMappings) reference(letter byte, path string) (string, string) 
 	return "", path
 }
 
-func (e candidateEvidence) screen(excluded *sensitivePaths) (mappings resourceMappings, err error) {
-	if excluded != nil {
-		if _, blocked := excluded.objects[e.id]; blocked {
-			return mappings, &AccessError{Status: ResourceExcluded}
-		}
+func (e candidateEvidence) screen(excluded *sensitivePaths, pin *nativeFile) (mappings resourceMappings, err error) {
+	if err := excluded.checkObject(e.id); err != nil {
+		return mappings, err
 	}
 	if err := e.screenNames(); err != nil {
 		if _, blocked := err.(*AccessError); blocked {
-			excluded.rememberObject(e.id)
+			return mappings, excluded.rememberObject(e.id, nil, pin)
 		}
 		return mappings, err
 	}
@@ -262,6 +260,7 @@ func (e candidateEvidence) screen(excluded *sensitivePaths) (mappings resourceMa
 	}
 	components = append(components, windowsComponent{e.names, dirs[len(dirs)-1].mode})
 	match := nameDifferent
+	var proved []string
 	for reference := range excluded.paths {
 		relative := reference[3:] // Stored Windows references are validated absolute DOS paths.
 		if compareWindowsRoute(components, relative, namePossible) == nameDifferent {
@@ -272,11 +271,14 @@ func (e candidateEvidence) screen(excluded *sensitivePaths) (mappings resourceMa
 		if relation == namePossible {
 			expanded = relative
 		}
-		match = max(match, compareWindowsRoute(components, expanded, relation))
-		if match == nameEquivalent {
-			excluded.rememberObject(e.id)
-			return mappings, &AccessError{Status: ResourceExcluded}
+		relation = compareWindowsRoute(components, expanded, relation)
+		match = max(match, relation)
+		if relation == nameEquivalent {
+			proved = append(proved, reference)
 		}
+	}
+	if len(proved) != 0 {
+		return mappings, excluded.rememberObject(e.id, proved, pin)
 	}
 	if match == namePossible {
 		return mappings, errAliasUnverified
