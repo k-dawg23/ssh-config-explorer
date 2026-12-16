@@ -144,6 +144,42 @@ func TestContentReadBudgets(t *testing.T) {
 	})
 }
 
+type candidateReaderFunc func([]byte) (int, error)
+
+func (read candidateReaderFunc) Read(p []byte) (int, error) { return read(p) }
+
+func TestContentReadFailuresWithBytes(t *testing.T) {
+	content := strings.Repeat("Host synthetic\n", MaxPrefix)
+	fault := errors.New("synthetic read failure")
+	for _, tc := range []struct {
+		name       string
+		read, size int
+	}{
+		{"full prefix", MaxPrefix, MaxPrefix + 1},
+		{"full remainder", MaxPrefix + 1, MaxPrefix + 1},
+		{"failed syscall after partial remainder", MaxPrefix + 1, MaxPrefix + 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := strings.NewReader(content[:tc.read])
+			reader := candidateReaderFunc(func(p []byte) (int, error) {
+				n, _ := source.Read(p)
+				if n == 0 {
+					return -1, fault
+				}
+				if n == len(p) && source.Len() == 0 {
+					return n, fault
+				}
+				return n, nil
+			})
+			b := new(loadBudget)
+			got, err := readCandidate(reader, tc.size, true, b)
+			if got != nil || !errors.Is(err, fault) || b.used[InputBytes] != tc.read {
+				t.Fatalf("read failure: %d bytes released, error %v, %d bytes charged", len(got), err, b.used[InputBytes])
+			}
+		})
+	}
+}
+
 func TestClassifiedWalkExcludesSSHResources(t *testing.T) {
 	d, _, root, req, ssh := discoveryFixture(t)
 	key := filepath.Join(ssh, "extensionless-resource")
@@ -184,6 +220,40 @@ func TestClassifiedWalkExcludesSSHResources(t *testing.T) {
 	}
 	_, err := d.session.SelectRoot(filepath.Join(ssh, "id_synthetic"))
 	statusIs(t, err, GuardRejected)
+}
+
+func TestClassifiedWalkRetainsNestedResourceExclusions(t *testing.T) {
+	d, _, root, req, ssh := discoveryFixture(t)
+	child := filepath.Join(ssh, "child")
+	resource := filepath.Join(ssh, "resource")
+	rootContent := "Include child child resource\n"
+	childContent := "Include resource\nCertificateFile ./resource\n"
+	writeFixture(t, req.Path, rootContent)
+	writeFixture(t, child, childContent)
+	writeFixture(t, resource, "Host "+withheld+"\n")
+	files := make(map[FileRequest]Review)
+	for _, request := range []FileRequest{
+		{Path: child, Origin: originFor(req.Path, 1)},
+		{Path: resource, Origin: originFor(req.Path, 1)},
+		{Path: resource, Origin: originFor(child, 1)},
+	} {
+		files[request] = prepareInclude(t, d.session, request)
+		approveOne(t, d.session, files[request])
+	}
+	got := d.walkClassified(root, req, nil, files)
+	exclusions := 0
+	for _, diagnostic := range got.Diagnostics {
+		if diagnostic.Code == "include_resource_excluded" {
+			exclusions++
+		}
+	}
+	if !got.Incomplete || exclusions != 3 || len(got.Occurrences) != 3 ||
+		d.budget.used[FileAttempts] != 6 || d.budget.used[InputBytes] != len(rootContent)+2*len(childContent) {
+		t.Fatalf("nested exclusions: %d visits, %+v, %v", len(got.Occurrences), got.Diagnostics, d.budget.used)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", got), withheld) {
+		t.Fatal("excluded bytes reached the walk output")
+	}
 }
 
 func TestClassifiedWalkRequiresCurrentContentDecision(t *testing.T) {

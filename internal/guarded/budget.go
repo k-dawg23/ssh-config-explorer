@@ -1,6 +1,9 @@
 package guarded
 
-import "io"
+import (
+	"errors"
+	"io"
+)
 
 const MaxInputBytes = 10 << 20
 const MaxFileAttempts = 256
@@ -37,7 +40,24 @@ func (b *loadBudget) read(reader io.Reader, buffer []byte) error {
 		b.exhausted = true
 		return &AccessError{Status: BudgetExhausted}
 	}
-	n, err := io.ReadFull(reader, buffer)
-	b.used[InputBytes] += n
-	return err
+	// io.ReadFull drops errors that arrive with the last requested bytes.
+	// Admission must preserve those errors and charge only bytes received.
+	for len(buffer) > 0 {
+		n, err := reader.Read(buffer)
+		if n < 0 || n > len(buffer) {
+			return errors.Join(ErrDenied, err)
+		}
+		b.used[InputBytes] += n
+		buffer = buffer[n:]
+		if err == io.EOF && len(buffer) > 0 {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrNoProgress
+		}
+	}
+	return nil
 }
