@@ -82,16 +82,30 @@ type Event struct {
 	Incomplete bool // Traversal reported an incomplete operation without missing input at this event.
 }
 type Value struct {
-	Value      string
+	Value string
+	Evidence
+	Unresolved  bool // Unsupported value, or a provisional scalar in the legacy scalar view.
+	Provisional bool // Earlier input, conditional activity or another pass can change the selection.
+}
+
+// Evidence identifies an occurrence even when the same Include site and file
+// are visited more than once. EventIndex orders declarations and gaps together.
+type Evidence struct {
 	Record     config.Record
 	Source     config.Source
-	Unresolved bool
+	EventIndex int
 }
+
 type Result struct {
-	Values      map[string]Value
-	Uncertain   map[string]bool
-	Incomplete  bool
-	Unsupported bool
+	Values       map[string]Value
+	Uncertain    map[string]bool // Scalar settings only.
+	IdentityFile IdentityList
+	Proxy        ProxySelection
+	// PassConditions records potentially applicable requests for another
+	// configuration pass. Initial Host matching is provisional when nonempty.
+	PassConditions []Evidence
+	Incomplete     bool // Source traversal did not complete.
+	Unsupported    bool // Evaluation encountered unsupported input or conditions.
 }
 
 var names = []string{"hostname", "user", "port", "identitiesonly", "forwardagent", "serveraliveinterval", "serveralivecountmax", "connecttimeout", "stricthostkeychecking"}
@@ -100,14 +114,20 @@ var names = []string{"hostname", "user", "port", "identitiesonly", "forwardagent
 // restoration already represented in each event's Scope and Enclosing fields.
 func Evaluate(host string, events []Event) Result {
 	out := Result{Values: map[string]Value{}, Uncertain: map[string]bool{}}
-	obscure := func() {
+	identitySeen := map[string]bool{}
+	canonicalEstablished := false
+	obscure := func(e Event, index int) {
 		for _, n := range names {
 			if _, ok := out.Values[n]; !ok {
 				out.Uncertain[n] = true
 			}
 		}
+		out.IdentityFile.addGap(evidence(e, index))
+		if out.Proxy.Selected == nil {
+			out.Proxy.Uncertain = true
+		}
 	}
-	for _, e := range events {
+	for index, e := range events {
 		out.Incomplete = out.Incomplete || e.Incomplete
 		if e.Invalid {
 			out.Unsupported = true
@@ -140,7 +160,7 @@ func Evaluate(host string, events []Event) Result {
 		if e.Missing {
 			out.Incomplete = true
 			if a != Inactive {
-				obscure()
+				obscure(e, index)
 			}
 			continue
 		}
@@ -148,21 +168,48 @@ func Evaluate(host string, events []Event) Result {
 		if r.Malformed {
 			out.Unsupported = true
 			if a != Inactive {
-				obscure()
+				obscure(e, index)
+			}
+		}
+		n := r.NormalizedKeyword
+		switch n {
+		case "identityfile":
+			if out.IdentityFile.add(e, index, a, identitySeen) && a != Inactive {
+				out.Unsupported = true
 			}
 			continue
-		}
-		if r.NormalizedKeyword == "host" || r.NormalizedKeyword == "match" || r.NormalizedKeyword == "include" {
+		case "proxyjump", "proxycommand":
+			if out.Proxy.add(e, index, a) {
+				out.Unsupported = true
+			}
+			continue
+		case "canonicalizehostname":
+			if a != Inactive && !canonicalEstablished {
+				no := !r.Malformed && len(r.Arguments) == 1 && strings.EqualFold(r.Arguments[0], "no")
+				if !no {
+					out.PassConditions = append(out.PassConditions, evidence(e, index))
+				}
+				canonicalEstablished = a == Active && !r.Malformed
+			}
+			continue
+		case "match":
+			if a != Inactive && matchRequestsPass(r.Arguments) {
+				out.PassConditions = append(out.PassConditions, evidence(e, index))
+			}
+			continue
+		case "host", "include":
 			continue
 		}
-		if !isScalar(r.NormalizedKeyword) {
+		if r.Malformed {
+			continue
+		}
+		if !isScalar(n) {
 			out.Unsupported = true
 			continue
 		}
 		if a == Inactive {
 			continue
 		}
-		n := r.NormalizedKeyword
 		if _, ok := out.Values[n]; ok {
 			continue
 		}
@@ -171,16 +218,24 @@ func Evaluate(host string, events []Event) Result {
 			continue
 		}
 		value, ok := scalar(n, r.Arguments)
-		source := e.Source
-		source.IncludeChain = append([]config.Location(nil), source.IncludeChain...)
-		r.Arguments = append([]string(nil), r.Arguments...)
-		out.Values[n] = Value{Value: value, Record: r, Source: source, Unresolved: !ok || out.Uncertain[n]}
+		out.Values[n] = Value{Value: value, Evidence: evidence(e, index),
+			Unresolved: !ok || out.Uncertain[n], Provisional: out.Uncertain[n]}
 		if !ok {
 			out.Unsupported = true
 			out.Uncertain[n] = true
 		}
 	}
+	if len(out.PassConditions) != 0 {
+		out.markPassUncertainty()
+	}
 	return out
+}
+
+func evidence(e Event, index int) Evidence {
+	r, source := e.Record, e.Source
+	r.Arguments = append([]string(nil), r.Arguments...)
+	source.IncludeChain = append([]config.Location(nil), source.IncludeChain...)
+	return Evidence{Record: r, Source: source, EventIndex: index}
 }
 func isScalar(s string) bool {
 	for _, n := range names {

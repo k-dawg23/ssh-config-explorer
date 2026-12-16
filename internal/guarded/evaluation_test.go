@@ -180,12 +180,58 @@ func TestTraversalEvaluationNestedScope(t *testing.T) {
 	}
 }
 
+func TestTraversalEvaluationIdentityAndProxy(t *testing.T) {
+	f := newSuppliedWalk(t, "IdentityFile ./root-key\nHost demo\nInclude child missing child\n"+
+		"IdentityFile ./tail-key\nProxyCommand example-command %h\n"+
+		"Host other\nInclude %unsupported\nIdentityFile ./ignored-key\n")
+	root := f.req.Path
+	child := f.file(t, "child", "IdentityFile ./child-key\nInclude grand\nHost other\nIdentityFile ./ignored-child-key\n")
+	grand := f.file(t, "grand", "ProxyJump relay\nIdentityFile ./grand-key\n")
+	f.approve(t, child, root, 3)
+	f.approve(t, grand, child, 2)
+
+	w := f.run()
+	events := w.EvaluationInput("demo")
+	r := evaluator.Evaluate("demo", events)
+	list := r.IdentityFile
+	want := []string{"./root-key", "./child-key", "./grand-key", "./tail-key"}
+	if !r.Incomplete || !list.Incomplete || len(list.Values) != len(want) ||
+		len(list.Declarations) != 9 || len(list.Gaps) != 1 {
+		t.Fatalf("accumulation: %+v", r)
+	}
+	gap := list.Gaps[0]
+	for i, v := range list.Values {
+		if v.Value != want[i] || v.Provisional != (i == 3) || (v.EventIndex > gap.EventIndex) != (i == 3) {
+			t.Errorf("identity %d: %+v, gap=%+v", i, v, gap)
+		}
+	}
+	wantChain := []config.Location{originFor(root, 3), originFor(child, 2)}
+	for _, d := range []evaluator.Evidence{list.Values[2].Evidence, list.Declarations[5].Evidence} {
+		if d.Record.Location != originFor(grand, 2) || !reflect.DeepEqual(d.Source.IncludeChain, wantChain) {
+			t.Fatalf("repeated grandchild identity provenance: %+v", d)
+		}
+	}
+	if list.Declarations[2].EventIndex >= gap.EventIndex || list.Declarations[5].EventIndex <= gap.EventIndex {
+		t.Fatalf("repeated occurrence did not straddle the gap: %+v", list)
+	}
+	p := r.Proxy
+	if p.Selected == nil || p.Selected.Value != "relay" || p.Selected.Unresolved || p.Selected.Provisional ||
+		p.Uncertain || len(p.Declarations) != 3 || p.Selected.Record.Location != originFor(grand, 1) ||
+		!reflect.DeepEqual(p.Selected.Source.IncludeChain, wantChain) ||
+		p.Declarations[2].Record.Raw != "ProxyCommand example-command %h" {
+		t.Fatalf("proxy precedence and provenance: %+v", p)
+	}
+	if !reflect.DeepEqual(r, evaluator.Evaluate("demo", w.EvaluationInput("demo"))) {
+		t.Fatal("evaluation was nondeterministic")
+	}
+}
+
 func TestTraversalEvaluationWildcard(t *testing.T) {
 	t.Run("partial", func(t *testing.T) {
-		f := newSuppliedWalk(t, "Include first branches/*/*.conf\nPort 22\n")
+		f := newSuppliedWalk(t, "Include first branches/*/*.conf\nPort 22\nProxyCommand none\n")
 		root := f.req.Path
-		first := f.file(t, "first", "User first\n")
-		usable := f.file(t, "branches/z-visible/site.conf", "HostName visible\n")
+		first := f.file(t, "first", "User first\nIdentityFile ./first-key\n")
+		usable := f.file(t, "branches/z-visible/site.conf", "HostName visible\nIdentityFile ./visible-key\nProxyJump relay\n")
 		f.file(t, "branches/a-unconsented/site.conf", "HostName inaccessible\n")
 		f.approve(t, first, root, 1)
 		dir := filepath.Dir(usable)
@@ -200,6 +246,13 @@ func TestTraversalEvaluationWildcard(t *testing.T) {
 		evaluatedValue(t, r, "port", "22", true)
 		if !r.Incomplete || len(w.Occurrences) != 3 || !w.Includes[1].Incomplete {
 			t.Fatalf("partial expansion: %+v", w)
+		}
+		list, proxy := r.IdentityFile, r.Proxy
+		if !list.Incomplete || len(list.Values) != 2 || list.Values[0].Provisional ||
+			!list.Values[1].Provisional || len(list.Gaps) != 1 ||
+			list.Gaps[0].EventIndex >= list.Values[1].EventIndex || !proxy.Uncertain ||
+			proxy.Selected == nil || !proxy.Selected.Provisional || proxy.Selected.Value != "relay" || proxy.Disabled {
+			t.Fatalf("partial expansion effect: %+v", r)
 		}
 	})
 	t.Run("discarded and caller stopped", func(t *testing.T) {
@@ -249,13 +302,19 @@ func TestTraversalEvaluationSourceLimits(t *testing.T) {
 				}
 			})
 			t.Run("after a value", func(t *testing.T) {
-				f := newSuppliedWalk(t, "User first\nPort 22\n")
-				f.d.budget.directives = config.MaxRecords - 1
+				f := newSuppliedWalk(t, "User first\nIdentityFile ./first-key\nProxyJump none\nPort 22\n")
+				f.d.budget.directives = config.MaxRecords - 3
 				w := run(f)
 				r := evaluator.Evaluate("demo", w.EvaluationInput("demo"))
 				evaluatedValue(t, r, "user", "first", false)
 				if !r.Incomplete || !r.Uncertain["port"] || len(r.Values) != 1 || !walkHas(w, "directive_limit") {
 					t.Fatalf("truncated root: %+v %+v", w, r)
+				}
+				list, proxy := r.IdentityFile, r.Proxy
+				if !list.Incomplete || len(list.Values) != 1 || list.Values[0].Provisional ||
+					len(list.Gaps) != 1 || list.Gaps[0].Record.Location != originFor(f.req.Path, 4) ||
+					proxy.Selected == nil || !proxy.Disabled || proxy.Uncertain {
+					t.Fatalf("truncated root identity and proxy: %+v", r)
 				}
 			})
 			t.Run("oversized line after a value", func(t *testing.T) {
